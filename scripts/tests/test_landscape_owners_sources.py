@@ -456,7 +456,7 @@ class FetchTests(unittest.TestCase):
             counts = sources.run_source(registry, Path(tmp))
         self.assertEqual((calls, counts["missing"], counts["unique_addresses"]), (["https://m/new"], 2, 1))
 
-    def test_bitget_maps_the_id_blocks_reads_the_bitcoin_gaps_and_resumes(self):
+    def test_bitget_samples_pages_reads_the_bitcoin_run_and_resumes(self):
         def wallet(chain, coin, link):
             return dict(chainName=chain, coinName=coin, amount=2.0, height="975571", snapshotTime="1794499200000",
                         walletUrl=link)
@@ -493,8 +493,9 @@ class FetchTests(unittest.TestCase):
             calls.clear()
             again = sources.run_source(registry, Path(tmp))
             rows_read, manifest = labels.load_supplement(Path(tmp) / "bitget" / "bitget_supplement.json")
-        # The top page, four samples (ids 10, 30, 60, 90) and the two gaps beside the sample that holds BITCOIN rows.
-        self.assertEqual((first, calls.count("queryReserveWalletDetailList")), (9, 0))
+        # The top page, four samples (ids 10, 30, 60, 90), then from the sample holding BITCOIN rows one page
+        # down and two up, each walk ending at a page that holds none.
+        self.assertEqual((first, calls.count("queryReserveWalletDetailList")), (8, 0))
         self.assertEqual(sorted({row["address"] for row in rows_read}), sorted((A, B, C, D, E, G)))
         self.assertEqual((counts["unique_addresses"], again["unique_addresses"], counts["btc_rows_on_other_networks"]), (6, 6, 1))
         found = manifest["enumeration"][0]

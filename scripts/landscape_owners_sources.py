@@ -1286,9 +1286,10 @@ BITGET = "https://www.bitget.com/v1/bill/proof/assets/public/"
 
 def run_bitget(source: dict, fetcher: Fetcher, operators: dict[str, dict]):
     """One Bitget reserve snapshot (options.audit, default the newest). The API answers 10 wallet rows per
-    request, ids descending, with no coin filter, and groups rows by chain and coin in id blocks. Pages
-    options.step ids apart map the blocks; every gap with a BITCOIN row at either end is then read in full.
-    Each reply is one line of <audit>.jsonl, so a rerun asks only for the pages it lacks."""
+    request, ids descending, with no coin filter, and lists each chain's coins in runs of about 500 rows
+    scattered among the other coins. A page every options.step ids finds the runs; from each page holding
+    BITCOIN rows the neighbours are read both ways until one holds none. Each reply is one line of
+    <audit>.jsonl, so a rerun asks only for the pages it lacks."""
     options = source.get("options", {})
     reply = fetcher.folder / ".reply.part"
 
@@ -1345,16 +1346,14 @@ def run_bitget(source: dict, fetcher: Fetcher, operators: dict[str, dict]):
 
     top = page(0)["startId"]
     pages.setdefault(top + 1, pages[0])
-    step = options.get("step", 1000)
-    marks = sorted({10, top} | set(range(step, top, step)))  # page(mark + 1) ends at id mark
-    for low, high in zip(marks, marks[1:]):
-        if bitcoin(page(low + 1)) or bitcoin(page(high + 1)):
-            last = high - 10
-            while last > low:
-                found = page(last + 1)
-                if found["endId"] > last:
-                    raise ValueError(f"{audit}: ids do not descend at {last}")
-                last = found["endId"] - 1
+    step = options.get("step", 250)
+    for mark in sorted({10, top} | set(range(step, top, step))):  # page(mark + 1) ends at id mark
+        found = page(mark + 1)
+        low = high = found
+        while bitcoin(low) and low["endId"] > 1:  # downwards: ids endId-1 to endId-10
+            low = page(low["endId"])
+        while bitcoin(high) and high["startId"] < top:  # upwards: ids startId+10 to startId+1
+            high = page(min(high["startId"] + 11, top + 1))
     rows = {found["startId"] - index: row for found in pages.values() for index, row in enumerate(found["rows"])}
     record = dict(url=url, local_path=archive.name, sha256=labels.sha256(archive), bytes=archive.stat().st_size,
                   fetched_at=max(found["fetched_at"] for found in pages.values()))
@@ -1382,7 +1381,7 @@ def run_bitget(source: dict, fetcher: Fetcher, operators: dict[str, dict]):
     return [ctx], [dict(audit=audit, snapshot=ctx.observed, bitcoin_height=height, rows_total=top, step=step,
                         rows_read=len(rows), requests_this_run=asked, bitcoin_rows=len(ctx.rows),
                         bitcoin_btc_read=round(total, 8), bitcoin_btc_stated=stated[0] if stated else None,
-                        limit=f"A BITCOIN block shorter than {step} rows that no sampled page touches is not read.")]
+                        limit=f"A BITCOIN run shorter than {step} rows that no sampled page touches is not read.")]
 
 
 RUNNERS = {"defillama": run_defillama, "bitget_wallets": run_bitget}

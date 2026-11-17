@@ -128,7 +128,8 @@ class InferTests(unittest.TestCase):
         con = duckdb.connect(str(self.root / "steps"), read_only=True)
         self.assertEqual(con.execute("SELECT count(*), min(low), max(high) FROM files").fetchone(), (2, 100, 104))
         self.assertEqual(con.execute("SELECT count(*) FROM txs").fetchone()[0], len(CHAIN))
-        self.assertEqual(con.execute("SELECT count(*) FROM cj").fetchone()[0], 1)
+        # every input of the transactions spending from two or more addresses, but for the CoinJoin shape
+        self.assertEqual(con.execute("SELECT count(*), count(DISTINCT tx_key) FROM cospent").fetchone(), (47, 15))
 
 
 if __name__ == "__main__":

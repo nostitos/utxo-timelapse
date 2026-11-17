@@ -21,7 +21,9 @@ plan, the validation bars and the open decisions are in
 `ingest` adds each event file once to a DuckDB file: `roles` (per transaction and address, how often and
 for how much it was spent from and paid) and `txs` (txid, input and output address counts, `loose` when
 value leaves to a script without an address, `equal3` when three or more outputs share one positive
-amount). Coinbase transactions are left out. The files must cover a gapless block range.
+amount). Coinbase transactions are left out. The files must cover a gapless block range. After new files
+it rebuilds `cospent`, the inputs of transactions that spend from two or more addresses outside a CoinJoin
+shape: a twelfth of `roles`, and all that the common-input rounds read.
 
 ## Rules
 

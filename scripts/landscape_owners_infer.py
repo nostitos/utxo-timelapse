@@ -117,8 +117,11 @@ def ingest(args) -> int:
     for (_, high), (low, _) in zip(spans, spans[1:]):
         if low != high + 1:
             raise SystemExit(f"blocks {high + 1} to {low - 1} are missing or held twice")
-    if added or args.replace_from is not None or not con.execute("SELECT count(*) FROM duckdb_tables() WHERE table_name = 'cj'").fetchone()[0]:
-        con.execute("CREATE OR REPLACE TABLE cj AS SELECT tx_key FROM txs WHERE equal3 AND in_addrs >= 3")
+    if added or args.replace_from is not None or not con.execute("SELECT count(*) FROM duckdb_tables() WHERE table_name = 'cospent'").fetchone()[0]:
+        # The inputs common-input ownership may use: spent with another address, outside a CoinJoin shape (three
+        # or more input addresses and three or more equal outputs). A twelfth of roles, so each round reads little.
+        con.execute("""CREATE OR REPLACE TABLE cospent AS SELECT r.tx_key, r.address FROM roles r JOIN txs x USING (tx_key)
+            WHERE r.n_in > 0 AND x.in_addrs >= 2 AND NOT (x.equal3 AND x.in_addrs >= 3)""")
     log(f"{added} files added; {len(spans)} held, blocks {spans[0][0]}-{spans[-1][1]}" if spans else "no files")
     return 0
 
@@ -133,17 +136,18 @@ def sweeps(con, name: str, lab: str, args) -> None:
         count(*) labelled FROM r JOIN {lab} l USING (address) WHERE r.n_out > 0 GROUP BY r.tx_key""")
     con.execute(f"""CREATE OR REPLACE TEMP TABLE sweep AS SELECT p.tx_key, p.entity FROM paid p JOIN x USING (tx_key)
         WHERE p.n = 1 AND p.labelled = x.out_addrs AND NOT x.loose AND x.in_addrs >= {args.min_inputs}""")
-    con.execute(f"""DELETE FROM sweep WHERE tx_key IN (SELECT r.tx_key FROM r JOIN sweep s USING (tx_key)
-        JOIN {lab} l USING (address) WHERE r.n_in > 0 AND l.entity <> s.entity)""")
-    con.execute("""CREATE OR REPLACE TEMP TABLE hub AS SELECT r.address, count(*) sweeps FROM r JOIN sweep USING (tx_key)
-        WHERE r.n_out > 0 GROUP BY r.address""")
-    con.execute("""CREATE OR REPLACE TEMP TABLE sweep_hub AS SELECT r.tx_key, max(h.sweeps) hub_sweeps,
-        arg_max(h.address, h.sweeps) hub FROM r JOIN sweep USING (tx_key) JOIN hub h USING (address)
-        WHERE r.n_out > 0 GROUP BY r.tx_key""")
-    con.execute(f"""CREATE OR REPLACE TEMP TABLE swept AS SELECT r.address, min(s.entity) entity, count(DISTINCT s.entity) n,
-        count(*) sweeps, min(r.tx_key) via_tx, max(h.hub_sweeps) hub_sweeps, arg_max(h.hub, h.hub_sweeps) hub
-        FROM r JOIN sweep s USING (tx_key) JOIN sweep_hub h USING (tx_key) ANTI JOIN {lab} USING (address)
-        WHERE r.n_in > 0 GROUP BY r.address""")
+    con.execute("CREATE OR REPLACE TEMP TABLE sr AS SELECT r.tx_key, r.address, r.n_in, r.n_out FROM r SEMI JOIN sweep USING (tx_key)")
+    con.execute(f"""DELETE FROM sweep WHERE tx_key IN (SELECT sr.tx_key FROM sr JOIN sweep s USING (tx_key)
+        JOIN {lab} l USING (address) WHERE sr.n_in > 0 AND l.entity <> s.entity)""")
+    con.execute("""CREATE OR REPLACE TEMP TABLE hub AS SELECT sr.address, count(*) sweeps FROM sr JOIN sweep USING (tx_key)
+        WHERE sr.n_out > 0 GROUP BY sr.address""")
+    con.execute("""CREATE OR REPLACE TEMP TABLE sweep_hub AS SELECT sr.tx_key, max(h.sweeps) hub_sweeps,
+        arg_max(h.address, h.sweeps) hub FROM sr JOIN sweep USING (tx_key) JOIN hub h USING (address)
+        WHERE sr.n_out > 0 GROUP BY sr.tx_key""")
+    con.execute(f"""CREATE OR REPLACE TEMP TABLE swept AS SELECT sr.address, min(s.entity) entity, count(DISTINCT s.entity) n,
+        count(*) sweeps, min(sr.tx_key) via_tx, max(h.hub_sweeps) hub_sweeps, arg_max(h.hub, h.hub_sweeps) hub
+        FROM sr JOIN sweep s USING (tx_key) JOIN sweep_hub h USING (tx_key) ANTI JOIN {lab} USING (address)
+        WHERE sr.n_in > 0 GROUP BY sr.address""")
     con.execute(f"""CREATE OR REPLACE TEMP TABLE {name} AS SELECT s.*, p.spends,
         s.n = 1 AND p.spends = s.sweeps AND s.hub_sweeps >= {args.min_hub_sweeps} AS ok FROM swept s JOIN (
           SELECT address, count(*) spends FROM r SEMI JOIN swept USING (address) WHERE n_in > 0 GROUP BY address) p
@@ -162,6 +166,7 @@ def infer(args) -> int:
     bounds = f"tx_key >= {low << 32} AND tx_key < {(high + 1) << 32}"
     con.execute(f"CREATE TEMP VIEW r AS SELECT * FROM chain.roles WHERE {bounds}")
     con.execute(f"CREATE TEMP VIEW x AS SELECT * FROM chain.txs WHERE {bounds}")
+    con.execute(f"CREATE TEMP VIEW c AS SELECT * FROM chain.cospent WHERE {bounds}")
     stages, counts = [], {}
 
     def stage(name: str) -> None:
@@ -200,14 +205,14 @@ def infer(args) -> int:
         NULL::VARCHAR via_address, NULL::VARCHAR root, address AS seed FROM seed""")
     per_hop = []
     for hop in range(1, args.hops + 1):
-        con.execute("""CREATE OR REPLACE TEMP TABLE t AS SELECT r.tx_key, min(o.entity) entity, min(o.address) via
-            FROM r JOIN own o USING (address) ANTI JOIN chain.cj USING (tx_key)
-            WHERE r.n_in > 0 GROUP BY r.tx_key HAVING count(DISTINCT o.entity) = 1 AND min(o.entity) <> ?""", [CONTESTED])
+        con.execute("""CREATE OR REPLACE TEMP TABLE t AS SELECT c.tx_key, min(o.entity) entity, min(o.address) via
+            FROM c JOIN own o USING (address) GROUP BY c.tx_key
+            HAVING count(DISTINCT o.entity) = 1 AND min(o.entity) <> ?""", [CONTESTED])
         con.execute(f"""INSERT INTO own SELECT n.address, n.entity, {hop}, n.via_tx, n.via,
               CASE WHEN {hop} = 1 THEN n.address ELSE p.root END, p.seed
-            FROM (SELECT r.address, CASE WHEN count(DISTINCT t.entity) = 1 THEN min(t.entity) ELSE '{CONTESTED}' END entity,
+            FROM (SELECT c.address, CASE WHEN count(DISTINCT t.entity) = 1 THEN min(t.entity) ELSE '{CONTESTED}' END entity,
                          min(t.tx_key) via_tx, arg_min(t.via, t.tx_key) via
-                  FROM r JOIN t USING (tx_key) ANTI JOIN own USING (address) WHERE r.n_in > 0 GROUP BY r.address) n
+                  FROM c JOIN t USING (tx_key) ANTI JOIN own USING (address) GROUP BY c.address) n
             JOIN own p ON p.address = n.via""")
         added, contested = con.execute(f"SELECT count(*), count(*) FILTER (entity = '{CONTESTED}') FROM own WHERE hop = {hop}").fetchone()
         per_hop.append(dict(hop=hop, addresses=added, contested=contested))
@@ -217,11 +222,10 @@ def infer(args) -> int:
     counts["hops"] = per_hop
     # Contradictions: a transaction spending two entities' addresses, or one spending a contested address.
     # Every inferred address in one is suspect, and so is the branch it came through, from its first hop on.
-    con.execute(f"""CREATE TEMP TABLE mixed AS SELECT r.tx_key, list(DISTINCT o.entity ORDER BY o.entity) entities
-        FROM r JOIN own o USING (address) ANTI JOIN chain.cj USING (tx_key) WHERE r.n_in > 0
-        GROUP BY r.tx_key HAVING count(DISTINCT o.entity) > 1""")
-    con.execute("""CREATE TEMP TABLE bad_root AS SELECT DISTINCT o.root FROM r JOIN mixed USING (tx_key)
-        JOIN own o USING (address) WHERE r.n_in > 0 AND o.hop > 0 AND o.root IS NOT NULL""")
+    con.execute("""CREATE TEMP TABLE mixed AS SELECT c.tx_key, list(DISTINCT o.entity ORDER BY o.entity) entities
+        FROM c JOIN own o USING (address) GROUP BY c.tx_key HAVING count(DISTINCT o.entity) > 1""")
+    con.execute("""CREATE TEMP TABLE bad_root AS SELECT DISTINCT o.root FROM c JOIN mixed USING (tx_key)
+        JOIN own o USING (address) WHERE o.hop > 0 AND o.root IS NOT NULL""")
     con.execute(f"""CREATE TEMP TABLE lab AS SELECT address, entity FROM own
         WHERE entity <> '{CONTESTED}' AND (hop = 0 OR root NOT IN (SELECT root FROM bad_root))""")
     counts["mixed_transactions"] = con.execute("SELECT count(*) FROM mixed").fetchone()[0]
@@ -233,22 +237,27 @@ def infer(args) -> int:
     stage("deposit sweeps")
     con.execute("""CREATE TEMP TABLE src AS SELECT address, entity FROM lab
         UNION ALL SELECT address, entity FROM first_sweeps WHERE n = 1""")
-    con.execute(f"""CREATE TEMP TABLE cons AS SELECT r.tx_key, min(s.entity) entity, count(*) sources
-        FROM r JOIN src s USING (address) ANTI JOIN chain.cj USING (tx_key) WHERE r.n_in > 0
-        GROUP BY r.tx_key HAVING count(DISTINCT s.entity) = 1 AND count(*) >= {args.min_inputs}""")
-    con.execute(f"""CREATE TEMP TABLE heir_all AS SELECT r.address, c.entity, count(*) txs, min(r.tx_key) first_tx,
-        max(r.tx_key) last_tx, sum(r.sats_out) sats_out FROM r JOIN cons c USING (tx_key) ANTI JOIN src USING (address)
-        WHERE r.n_out > 0 GROUP BY r.address, c.entity""")
+    con.execute(f"""CREATE TEMP TABLE cons AS SELECT c.tx_key, min(s.entity) entity, count(*) sources
+        FROM c JOIN src s USING (address) GROUP BY c.tx_key
+        HAVING count(DISTINCT s.entity) = 1 AND count(*) >= {args.min_inputs}""")
+    con.execute("""CREATE TEMP TABLE cr AS SELECT r.tx_key, r.address, r.sats_out FROM r SEMI JOIN cons USING (tx_key)
+        WHERE r.n_out > 0""")
+    con.execute("""CREATE TEMP TABLE heir_all AS SELECT r.address, k.entity, count(*) txs, min(r.tx_key) first_tx,
+        max(r.tx_key) last_tx, sum(r.sats_out) sats_out FROM cr r JOIN cons k USING (tx_key) ANTI JOIN src USING (address)
+        GROUP BY r.address, k.entity""")
     con.execute(f"""CREATE TEMP TABLE heir AS SELECT h.address, h.entity, h.txs, h.first_tx, h.last_tx, h.sats_out,
           h.purity, d.sources, d.sources >= {args.min_heir_sources} AND h.purity >= {args.min_heir_purity} AS ok
         FROM (SELECT *, txs / sum(txs) OVER (PARTITION BY address) AS purity FROM heir_all) h JOIN (
           SELECT h.address, h.entity, count(DISTINCT i.address) sources FROM heir_all h
-          JOIN r o ON o.address = h.address AND o.n_out > 0 JOIN cons c ON c.tx_key = o.tx_key AND c.entity = h.entity
-          JOIN r i ON i.tx_key = c.tx_key AND i.n_in > 0 SEMI JOIN src ON src.address = i.address
+          JOIN cr o ON o.address = h.address JOIN cons k ON k.tx_key = o.tx_key AND k.entity = h.entity
+          JOIN c i ON i.tx_key = k.tx_key SEMI JOIN src ON src.address = i.address
           WHERE h.txs >= {args.min_heir_txs} GROUP BY h.address, h.entity) d USING (address, entity)""")
     stage("hot-wallet succession")
     con.execute(f"CREATE TEMP TABLE lab2 AS SELECT * FROM lab UNION ALL SELECT address, entity FROM heir WHERE ok AND entity NOT LIKE '{NEGATIVE}%'")
-    sweeps(con, "final_sweeps", "lab2", args)
+    if con.execute("SELECT count(*) FROM lab2").fetchone() == con.execute("SELECT count(*) FROM lab").fetchone():
+        con.execute("CREATE TEMP TABLE final_sweeps AS SELECT * FROM first_sweeps")
+    else:
+        sweeps(con, "final_sweeps", "lab2", args)
     stage("deposit sweeps with inherited wallets")
 
     # Claims, each with the transaction that links it and what it did in the range.
@@ -310,8 +319,8 @@ def infer(args) -> int:
             for key in ((row["method"], row["status"], "all"), (row["method"], row["status"], row["truth"])):
                 group = groups.setdefault(key, dict(same=0, other=0))
                 group["same" if row["claimed"] == row["truth"] else "other"] += row["addresses"]
-        eligible = dict(con.execute("""SELECT h.entity, count(DISTINCT h.address) FROM r JOIN hidden h USING (address)
-            JOIN x USING (tx_key) WHERE r.n_in > 0 AND x.in_addrs >= 2 GROUP BY h.entity""").fetchall())
+        eligible = dict(con.execute("""SELECT h.entity, count(DISTINCT h.address) FROM c JOIN hidden h USING (address)
+            GROUP BY h.entity""").fetchall())
         validation = dict(
             holdout=dict(share=args.holdout_share, seeds_before=args.seeds_before, hidden=counts["hidden"], seeds=counts["seeds"]),
             note=("Agreement among claims that a hidden label can judge. A claim no hidden label names is unknown, "

@@ -309,10 +309,10 @@
       "license": "not stated",
       "evidence_type": "service_disclosure",
       "options": {
-        "step": 1000,
+        "step": 250,
         "max_requests": 70000
       },
-      "note": "Public API that returns 10 wallet rows per request (larger pages and coin filters are ignored); a snapshot holds 1.5 to 2.2 million rows in id blocks per chain and coin. The adapter samples a page every 1,000 ids and reads only the gaps that touch BITCOIN rows, still hours at one request a second, so it is deferred from routine runs: fetch-sources runs it only when named with --source bitget. options.audit pins a snapshot; the default is the newest.",
+      "note": "Public API that returns 10 wallet rows per request (larger pages and coin filters are ignored); a snapshot holds 1.5 to 2.2 million rows, each chain's coins in runs of about 500 rows scattered among the others. The adapter samples a page every 250 ids and reads on from each page that holds BITCOIN rows until one holds none, still hours at one request a second, so it is deferred from routine runs: fetch-sources runs it only when named with --source bitget. options.audit pins a snapshot; the default is the newest.",
       "operator_hosts": [
         "bitget.com/",
         "twitter.com/bitgetglobal/"

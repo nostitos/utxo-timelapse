@@ -38,9 +38,9 @@ status and a note. Exchanges with no usable list stay in it with the reason, as 
 `reported_only`, `blocked_login`, `blocked_antibot` or `deferred`. `fetch-sources`
 ([`landscape_owners_sources.py`](../scripts/landscape_owners_sources.py)) runs
 the active ones, and a deferred source that has an adapter only when it is named: Bitget's API serves 10
-wallet rows per request with no coin filter, so `--source bitget` samples a page every 1,000 ids to map
-the coin blocks of the newest snapshot, reads the gaps that touch Bitcoin rows, and keeps every reply in
-`research/bitget/<audit>.jsonl`. That is hours at one request a second; a rerun asks only for the pages
+wallet rows per request with no coin filter and lists Bitcoin rows in runs of about 500 among the other
+coins, so `--source bitget` samples a page every 250 ids of the newest snapshot, reads on from each page
+that holds Bitcoin rows until one holds none, and keeps every reply in `research/bitget/<audit>.jsonl`. That is hours at one request a second; a rerun asks only for the pages
 it lacks, and the supplement records the BTC it read beside the total Bitget states.
 Each source archives every file it reads under `research/<id>/` with its URL, fetch time,
 SHA-256 and licence, keeps Bitcoin mainnet rows only, and writes `<id>_labels.csv`,
