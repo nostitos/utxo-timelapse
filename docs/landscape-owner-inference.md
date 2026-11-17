@@ -31,7 +31,7 @@ shape: a twelfth of `roles`, and all that the common-input rounds read.
 | --- | --- | --- |
 | `onchain_common_input` | An unlabelled address spent in a transaction whose labelled inputs all belong to one entity joins that entity. Repeated until nothing is added; `hop` counts the rounds, `seed_address` and `seed_tier` name the listed address the chain of links starts from, and `via_address` and `witness_txid` the last link. | `--hops` (8) |
 | `onchain_deposit_sweep` | An unlabelled address spent into a transaction that has at least five input addresses, pays only one entity's labelled addresses and sends no value to a script without an address. It is `accepted` when every spend of the address in the range was such a sweep for that entity and one of them paid a wallet that 20 sweeps paid; otherwise it stays a `candidate`. | `--min-inputs` (5), `--min-hub-sweeps` (20) |
-| `onchain_hot_wallet_succession` | An unlabelled address paid by transactions that spend at least five of one entity's source addresses (labelled, or swept into its wallets at least once). It is `proposed` at 1,000 distinct sources when 99% of such transactions paying it are that entity's; sweeps into a proposed wallet then count as sweeps, and those claims carry `seed_tier` `inherited wallet`. Every proposed wallet needs a person's review. | `--min-heir-sources` (1000), `--min-heir-purity` (0.99), `--min-heir-txs` (20) |
+| `onchain_hot_wallet_succession` | An unlabelled address that receives at least half the value of transactions spending at least five of one entity's source addresses (labelled, or swept into its wallets at least once). It is `proposed` at 1,000 distinct sources when 99% of such transactions paying it are that entity's; sweeps into a proposed wallet then count as sweeps, and those claims carry `seed_tier` `inherited wallet`. Every proposed wallet needs a person's review. | `--min-heir-sources` (1000), `--min-heir-purity` (0.99), `--min-heir-txs` (20) |
 
 What is left out on purpose:
 
@@ -103,6 +103,21 @@ scratch; there is no incremental state to drift.
 | New or changed seeds | Run `infer` again with the new catalog; nothing is extracted. A newly listed address can confirm or contradict earlier claims, so compare the two `claims.parquet`. |
 | A reorganisation | Extract the replaced blocks again and `ingest --replace-from HEIGHT`, which drops every file reaching that height before adding the new ones. |
 | A rule or parameter change | Run `infer` and both holdouts again. |
+
+Measured on 16 November 2026 on the node (one SATA disk reading about 320 MB/s, 26 GB of memory), for
+blocks 916,828 to 976,201: 59,374 blocks, 998 million events, 232 million transactions.
+
+| Step | Time | Space |
+| --- | --- | --- |
+| Extract 9,374 blocks of events, 8 workers | 13.5 min | 11 GB (the first 50,000 blocks hold 53 GB) |
+| `ingest` all 594 files, 6 threads | 13 min, then 79 s for `cospent` | a 43 GB database |
+| `infer`, 4 threads, 8 GB limit | 9 to 22 min, by what the disk cache holds | 8.3 GB peak, nothing spilled |
+| Each holdout run | 11 to 13 min | the same |
+| `ingest --replace-from` for the last file | 2 min | none |
+
+The disk sets the pace: the rounds of common-input ownership take a minute together, and the rest is a
+dozen passes over `roles`. A month of new blocks (about 4,400) costs about 7 minutes and 5 GB to
+extract, a minute to ingest and 3 GB of database, then the same inference runs.
 
 The owner extraction is a separate cost: lighting inferred addresses means `extract` reads each one's
 whole history, as for any newly listed address ([landscape-owners.md](landscape-owners.md)).

@@ -1,7 +1,7 @@
 # Exchange address discovery and heuristic validation plan
 
 **Planning baseline:** 16 November 2026  
-**Status:** research and validation design; implementation has not started.  
+**Status:** carried out on 16 November 2026 up to the review package; the tool is described in [landscape-owner-inference.md](landscape-owner-inference.md) and the results are in `/Volumes/4T Data/buv_owners/research-20261116/report.md`. The sections below are the plan as approved.  
 **Deliverable:** a reproducible research catalog and coverage report for a later Owners-view decision.
 
 ## 1. Objective and agreed scope

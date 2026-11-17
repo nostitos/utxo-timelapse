@@ -240,8 +240,11 @@ def infer(args) -> int:
     con.execute(f"""CREATE TEMP TABLE cons AS SELECT c.tx_key, min(s.entity) entity, count(*) sources
         FROM c JOIN src s USING (address) GROUP BY c.tx_key
         HAVING count(DISTINCT s.entity) = 1 AND count(*) >= {args.min_inputs}""")
-    con.execute("""CREATE TEMP TABLE cr AS SELECT r.tx_key, r.address, r.sats_out FROM r SEMI JOIN cons USING (tx_key)
-        WHERE r.n_out > 0""")
+    # Whom each consolidation mainly pays: an exchange that funds withdrawals from many of its addresses pays
+    # its customers this way too, but a customer rarely takes half of the transaction.
+    con.execute("""CREATE TEMP TABLE cr AS SELECT tx_key, address, sats_out FROM (
+          SELECT r.tx_key, r.address, r.sats_out, sum(r.sats_out) OVER (PARTITION BY r.tx_key) total
+          FROM r SEMI JOIN cons USING (tx_key) WHERE r.n_out > 0) WHERE 2 * sats_out >= total""")
     con.execute("""CREATE TEMP TABLE heir_all AS SELECT r.address, k.entity, count(*) txs, min(r.tx_key) first_tx,
         max(r.tx_key) last_tx, sum(r.sats_out) sats_out FROM cr r JOIN cons k USING (tx_key) ANTI JOIN src USING (address)
         GROUP BY r.address, k.entity""")
