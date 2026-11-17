@@ -303,10 +303,16 @@
       "entity": "Bitget",
       "status": "deferred",
       "cadence": "monthly",
+      "parse": "bitget_wallets",
       "url": "https://www.bitget.com/v1/bill/proof/assets/public/queryReserveWalletDetailList",
       "landing": "https://www.bitget.com/promotion/proof-of-reserves",
       "license": "not stated",
-      "note": "Public API, but it returns 10 wallet rows per request (larger pages and coin filters are ignored), so one snapshot of about 2.17 million rows needs about 217,000 requests, 2.5 days at one per second, and BTC rows are not contiguous. Deferred; DefiLlama's Bitget list covers part.",
+      "evidence_type": "service_disclosure",
+      "options": {
+        "step": 1000,
+        "max_requests": 70000
+      },
+      "note": "Public API that returns 10 wallet rows per request (larger pages and coin filters are ignored); a snapshot holds 1.5 to 2.2 million rows in id blocks per chain and coin. The adapter samples a page every 1,000 ids and reads only the gaps that touch BITCOIN rows, still hours at one request a second, so it is deferred from routine runs: fetch-sources runs it only when named with --source bitget. options.audit pins a snapshot; the default is the newest.",
       "operator_hosts": [
         "bitget.com/",
         "twitter.com/bitgetglobal/"

@@ -121,7 +121,7 @@ def load_registry(path: Path) -> list[dict]:
                              f"{labels.normalize_entity(entity)!r}")
         if not source.get("license") or not source.get("landing"):
             raise ValueError(f"{ident}: landing and license are required ('not stated' when none is)")
-        if source["status"] != "active":
+        if source["status"] != "active" and "parse" not in source:  # a deferred source with an adapter runs when named
             continue
         if source.get("parse") not in PARSERS and source.get("parse") not in RUNNERS:
             raise ValueError(f"{ident}: unknown parse {source.get('parse')!r}")
@@ -147,11 +147,13 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None  # the 3xx reaches the caller as an HTTPError
 
 
-def http_get(url: str, path: Path, headers: dict | None = None, redirects: bool = True) -> tuple[int, dict]:
-    """Stream url into path at most once a second per host. 304, 403, 404 and 410 are returned;
-    so are redirects when redirects is false. Timeouts, 429 and 5xx are retried; anything else raises."""
+def http_get(url: str, path: Path, headers: dict | None = None, redirects: bool = True,
+             data: bytes | None = None) -> tuple[int, dict]:
+    """Stream url into path at most once a second per host (a POST of data when given). 304, 403, 404 and
+    410 are returned; so are redirects when redirects is false. Timeouts, 429 and 5xx are retried; anything
+    else raises."""
     host = urllib.parse.urlsplit(url).hostname or ""
-    request = urllib.request.Request(url, headers={"User-Agent": AGENT, **(headers or {})})
+    request = urllib.request.Request(url, data=data, headers={"User-Agent": AGENT, **(headers or {})})
     opener = urllib.request.build_opener() if redirects else urllib.request.build_opener(NoRedirect)
     problem = None
     for attempt in range(5):
@@ -1279,7 +1281,111 @@ def run_defillama(source: dict, fetcher: Fetcher, operators: dict[str, dict]):
                                           adapters=report, dynamic_book_entries=sorted(dynamic))]
 
 
-RUNNERS = {"defillama": run_defillama}
+BITGET = "https://www.bitget.com/v1/bill/proof/assets/public/"
+
+
+def run_bitget(source: dict, fetcher: Fetcher, operators: dict[str, dict]):
+    """One Bitget reserve snapshot (options.audit, default the newest). The API answers 10 wallet rows per
+    request, ids descending, with no coin filter, and groups rows by chain and coin in id blocks. Pages
+    options.step ids apart map the blocks; every gap with a BITCOIN row at either end is then read in full.
+    Each reply is one line of <audit>.jsonl, so a rerun asks only for the pages it lacks."""
+    options = source.get("options", {})
+    reply = fetcher.folder / ".reply.part"
+
+    def post(name: str, body: dict):
+        for _ in range(30):  # hours of requests outlast short outages
+            try:
+                status, _headers = http_get(BITGET + name, reply, {"Content-Type": "application/json"},
+                                            data=json.dumps(body).encode())
+                answer = json.loads(reply.read_bytes()) if status == 200 else {}
+                if answer.get("code") == "200":
+                    return answer["data"]
+                problem = f"HTTP {status}, code {answer.get('code')}: {answer.get('msg')}"
+            except (RuntimeError, ValueError) as exc:
+                problem = str(exc)
+            log(f"{source['id']}: {name}: {problem}; asking again in a minute")
+            time.sleep(60)
+        raise RuntimeError(f"{BITGET}{name}: {problem}")
+
+    audit = options.get("audit") or max(post("queryTotalReserveAmount", {}),
+                                        key=lambda item: int(item["snapshotTime"]))["auditId"]
+    url = f"{BITGET}queryReserveWalletDetailList#{audit}"
+    archive = fetcher.folder / f"{audit}.jsonl"
+    if not archive.exists() and url in fetcher.reuse:
+        shutil.copyfile(fetcher.reuse[url][0], archive)  # a copy: this run appends to it
+    pages = {}
+    if archive.exists():
+        raw = archive.read_bytes()
+        whole = raw[:raw.rfind(b"\n") + 1]  # a run killed mid-write leaves a partial last line
+        if whole != raw:
+            archive.write_bytes(whole)
+        pages = {page["maxId"]: page for page in map(json.loads, whole.splitlines())}
+    asked = 0
+
+    def page(max_id: int) -> dict:
+        """Rows max_id-1 down to max_id-10; 0 asks for the highest ids."""
+        nonlocal asked
+        if max_id not in pages:
+            if asked >= options.get("max_requests", 70000):
+                raise RuntimeError(f"{audit} needs more than {asked} requests; raise options.max_requests to go on")
+            data = post("queryReserveWalletDetailList", dict(auditId=audit, pageSize=10, maxId=max_id, isNext=True))
+            if data.get("auditId") != audit or not isinstance(data.get("walletAssetDetails"), list):
+                raise ValueError(f"{audit}: unrecognised reply for maxId {max_id}")
+            pages[max_id] = dict(maxId=max_id, fetched_at=now(), startId=int(data["startId"]),
+                                 endId=int(data["endId"]), rows=data["walletAssetDetails"])
+            with archive.open("a") as stream:
+                stream.write(json.dumps(pages[max_id], separators=(",", ":")) + "\n")
+            asked += 1
+            if asked % 500 == 0:
+                log(f"{source['id']}: {audit} {asked} requests, {len(pages)} pages")
+        return pages[max_id]
+
+    def bitcoin(found: dict) -> bool:
+        return any(row.get("chainName") == "BITCOIN" for row in found["rows"])
+
+    top = page(0)["startId"]
+    pages.setdefault(top + 1, pages[0])
+    step = options.get("step", 1000)
+    marks = sorted({10, top} | set(range(step, top, step)))  # page(mark + 1) ends at id mark
+    for low, high in zip(marks, marks[1:]):
+        if bitcoin(page(low + 1)) or bitcoin(page(high + 1)):
+            last = high - 10
+            while last > low:
+                found = page(last + 1)
+                if found["endId"] > last:
+                    raise ValueError(f"{audit}: ids do not descend at {last}")
+                last = found["endId"] - 1
+    rows = {found["startId"] - index: row for found in pages.values() for index, row in enumerate(found["rows"])}
+    record = dict(url=url, local_path=archive.name, sha256=labels.sha256(archive), bytes=archive.stat().st_size,
+                  fetched_at=max(found["fetched_at"] for found in pages.values()))
+    ctx = Context(source, record, "")
+    total, height = 0.0, None
+    for ident in sorted(rows):
+        row = rows[ident]
+        if row.get("coinName") != "BTC":
+            continue
+        if row.get("chainName") != "BITCOIN":
+            ctx.dropped[f"BTC on {row.get('chainName')}"] += 1
+            continue
+        height = row["height"]
+        ctx.observed = dt.datetime.fromtimestamp(int(row["snapshotTime"]) / 1000, dt.timezone.utc).date().isoformat()
+        # walletUrl is an explorer link, or the literal 'null' followed by the address
+        if ctx.add(str(row["walletUrl"]).rsplit("/", 1)[-1].removeprefix("null"),
+                   f"Bitget proof-of-reserves wallet list, audit {audit} at Bitcoin block {height}. The list does "
+                   f"not separate Bitget's own wallets from customer deposit addresses.", where=f"row {ident}"):
+            total += float(row["amount"])
+    if not ctx.rows:
+        raise ValueError(f"{audit}: no BITCOIN rows among {len(rows)} rows read")
+    stated = [chain["platformTotalAmount"]
+              for coin in post("queryPlatformReserveDetail", dict(auditId=audit))["platformAssetDetailListList"]
+              if coin["coinName"] == "BTC" for chain in coin["platformTotalAssetList"] if chain["chainName"] == "BITCOIN"]
+    return [ctx], [dict(audit=audit, snapshot=ctx.observed, bitcoin_height=height, rows_total=top, step=step,
+                        rows_read=len(rows), requests_this_run=asked, bitcoin_rows=len(ctx.rows),
+                        bitcoin_btc_read=round(total, 8), bitcoin_btc_stated=stated[0] if stated else None,
+                        limit=f"A BITCOIN block shorter than {step} rows that no sampled page touches is not read.")]
+
+
+RUNNERS = {"defillama": run_defillama, "bitget_wallets": run_bitget}
 
 
 # --- one source -----------------------------------------------------------------------------
@@ -1406,7 +1512,8 @@ def fetch_sources(registry: Path, research: Path, only=(), reuse=()) -> int:
     report_path = research / "fetch_report.json"
     failed = 0
     for source in sources:
-        if source["status"] != "active" or (only and source["id"] not in only):
+        # Every active source, or the named ones: naming a deferred source that has an adapter runs it.
+        if (source["id"] not in only or "parse" not in source) if only else source["status"] != "active":
             continue
         log(f"{source['id']}: fetching")
         try:

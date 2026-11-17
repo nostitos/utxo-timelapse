@@ -35,9 +35,14 @@ The sources are listed in [`scripts/landscape_owners_sources.json`](../scripts/l
 one entry per source: id, canonical entity, how its files are found (`fetch`) and read (`parse`), URL
 or pattern, cadence, evidence type, stated licence, the hosts that count as the operator's own,
 status and a note. Exchanges with no usable list stay in it with the reason, as `no_public_list`,
-`reported_only`, `blocked_login`, `blocked_antibot` or `deferred` (Bitget: public, but 10 rows per
-request). `fetch-sources` ([`landscape_owners_sources.py`](../scripts/landscape_owners_sources.py)) runs
-the active ones. Each archives every file it reads under `research/<id>/` with its URL, fetch time,
+`reported_only`, `blocked_login`, `blocked_antibot` or `deferred`. `fetch-sources`
+([`landscape_owners_sources.py`](../scripts/landscape_owners_sources.py)) runs
+the active ones, and a deferred source that has an adapter only when it is named: Bitget's API serves 10
+wallet rows per request with no coin filter, so `--source bitget` samples a page every 1,000 ids to map
+the coin blocks of the newest snapshot, reads the gaps that touch Bitcoin rows, and keeps every reply in
+`research/bitget/<audit>.jsonl`. That is hours at one request a second; a rerun asks only for the pages
+it lacks, and the supplement records the BTC it read beside the total Bitget states.
+Each source archives every file it reads under `research/<id>/` with its URL, fetch time,
 SHA-256 and licence, keeps Bitcoin mainnet rows only, and writes `<id>_labels.csv`,
 `<id>_rejected.csv` and `<id>_supplement.json`, the manifest the label script loads. A file without a
 recognisable address table fails its source; `fetch_report.json` records every outcome and the other
