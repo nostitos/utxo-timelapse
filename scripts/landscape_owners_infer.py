@@ -5,9 +5,10 @@
   infer     common-input ownership, deposit sweeps and hot-wallet succession, seeded by the label catalog
   balances  confirmed balance of chosen claims, from Fulcrum
   compare   WalletExplorer's wallet name for chosen claims, as an outside opinion
+  accept    a label supplement for the claims a person accepted, each with its witness transaction
 
-Claims are evidence of a different kind from a published list. They are written beside the catalog and
-never into it, and nothing here feeds the Owners view. Python 3.10+ with DuckDB.
+Claims are evidence of a different kind from a published list. They are written beside the catalog, and
+only the ones a person names to accept reach it, as their own evidence type. Python 3.10+ with DuckDB.
 """
 from __future__ import annotations
 
@@ -397,6 +398,72 @@ def compare(args) -> int:
     return 0
 
 
+WHY = {METHODS[0]: "it is spent together with addresses attributed to {entity}, {hop} links from a listed one",
+       METHODS[1]: "every spend of it is a sweep into {entity}'s wallets, {strength} sweeps into the busiest",
+       METHODS[2]: "{strength} addresses attributed to {entity} consolidate into it"}
+
+
+def accept(args) -> int:
+    """A label supplement (address_coverage_labels.load_supplement) for accepted claims: the addresses named,
+    and those of an earlier supplement (--carry) that this run still claims for the same entity. Each one's
+    witness transaction is archived from a public explorer and checked against its txid."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import address_coverage_labels as labels
+    import landscape_owners as owners
+    import landscape_owners_sources as sources
+    run = json.loads(args.manifest.read_text())
+    low = run["arguments"].get("start") or run["database"]["low"]
+    high = run["arguments"].get("end") or run["database"]["high"]
+    carried = {row["address"]: row["entity"] for row in labels.load_supplement(args.carry)[0]} if args.carry else {}
+    wanted = list(dict.fromkeys([*args.address, *carried]))
+    cursor = duckdb.connect().execute("""SELECT * FROM read_parquet(?) WHERE status IN ('accepted', 'proposed')
+        AND address IN (SELECT unnest(?))""", [str(args.claims), wanted])
+    names = [column[0] for column in cursor.description]
+    claims = {}
+    for values in cursor.fetchall():
+        claim = dict(zip(names, values))
+        if carried.get(claim["address"], claim["entity"]) == claim["entity"]:
+            claims.setdefault(claim["address"], []).append(claim)
+    args.out.mkdir(parents=True, exist_ok=True)
+    rows, archived, dropped = [], [], []
+    for address in wanted:
+        if len(claims.get(address, [])) != 1:
+            if address in args.address:
+                raise SystemExit(f"{address}: {len(claims.get(address, []))} accepted or proposed claims; accept needs exactly one")
+            dropped.append(dict(address=address, entity=carried[address], reason="this run no longer claims it"))
+            continue
+        claim = claims[address][0]
+        txid = claim["witness_txid"]
+        url, path = f"https://mempool.space/api/tx/{txid}/hex", args.out / f"{txid}.hex"
+        if not path.exists() and sources.http_get(url, path)[0] != 200:
+            raise SystemExit(f"{url} is not available")
+        if owners.parse_tx(bytes.fromhex(path.read_text().strip()))[0] != txid:
+            raise SystemExit(f"{path} is not transaction {txid}")
+        rows.append(dict(
+            address=address, entity=claim["entity"], source=url, observed_date=run["created"][:10],
+            confidence="inferred_onchain", evidence_type=claim["method"], historical_note=(
+                f"Inferred from the chain and accepted on review; no list names it. In blocks {low} to {high} "
+                + WHY[claim["method"]].format(**claim) + f"; witness transaction {txid} at block {claim['witness_height']}. "
+                "An inference is not proof of control, least of all outside those blocks.")))
+        archived.append(dict(
+            url=url, local_path=path.name, sha256=labels.sha256(path), bytes=path.stat().st_size,
+            fetched_at=dt.datetime.fromtimestamp(path.stat().st_mtime, dt.timezone.utc).isoformat(),
+            license="Bitcoin block chain data, as mempool.space serves it", observed=run["created"][:10],
+            claim={key: claim[key] for key in ("address", "entity", "method", "status", "hop", "seed_tier", "seed_address",
+                                               "via_address", "strength", "txs", "first_height", "last_height",
+                                               "sats_spent", "sats_received")}))
+    labels.write_csv(args.out / "inferred_labels.csv", rows)
+    sources.write_json(args.out / "inferred_supplement.json", dict(
+        source_id="inferred", adapter="landscape_owners_infer accept", labels_csv="inferred_labels.csv",
+        labels_sha256=labels.sha256(args.out / "inferred_labels.csv"), sources=archived, dropped=dropped,
+        inference={key: run[key] for key in ("created", "script_sha256", "labels_sha256", "negatives_sha256", "database", "arguments")},
+        counts=dict(unique_addresses=len(rows), dropped=len(dropped)), generated_at=sources.now(),
+        policy=("Addresses a person accepted from the on-chain inference (docs/landscape-owner-inference.md). They "
+                "enter the extended catalog as their own evidence type and never against a published label.")))
+    log(f"{len(rows)} accepted, {len(dropped)} no longer claimed; wrote {args.out / 'inferred_supplement.json'}")
+    return 0
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -439,6 +506,13 @@ def main(argv=None) -> int:
     four.add_argument("--addresses", type=Path, required=True)
     four.add_argument("--out", type=Path, required=True)
     four.set_defaults(run=compare)
+    five = commands.add_parser("accept", help="a label supplement for the claims a person accepted")
+    five.add_argument("--claims", type=Path, required=True, help="a run's claims.parquet")
+    five.add_argument("--run", dest="manifest", type=Path, required=True, help="that run's run.json")
+    five.add_argument("--address", action="append", default=[], help="an address to accept (repeatable)")
+    five.add_argument("--carry", type=Path, help="an earlier inferred_supplement.json whose addresses stay while still claimed")
+    five.add_argument("--out", type=Path, required=True, help="the supplement's folder, such as labels-<date>/research/inferred")
+    five.set_defaults(run=accept)
     args = parser.parse_args(argv)
     return args.run(args)
 

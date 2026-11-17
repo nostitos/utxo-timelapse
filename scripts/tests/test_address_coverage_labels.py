@@ -172,6 +172,7 @@ tags:
 
     def test_third_party_supplement_rows_join_the_reported_tier(self):
         tagged = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"
+        heir = "3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy"
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             repo = root / "tagpacks"
@@ -185,10 +186,14 @@ tags:
             git("add", ".")
             git("-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-qm", "packs")
             (root / "source.csv").write_text("source")
+            inferred = dict(source="https://example.com/list", confidence="inferred_onchain",
+                            evidence_type="onchain_hot_wallet_succession")
             labels.write_csv(root / "labels.csv", [
                 {**evidence(), "entity": "HTX", "source": "https://example.com/list"},
                 {**evidence(), "address": tagged, "entity": "Bingbon/BingX", "source": "https://example.com/list",
-                 "confidence": "third_party_reported", "evidence_type": "third_party_exact_tag"}])
+                 "confidence": "third_party_reported", "evidence_type": "third_party_exact_tag"},
+                {**evidence(), **inferred, "address": heir, "entity": "HTX"},
+                {**evidence(), **inferred, "address": tagged, "entity": "HTX"}])  # BingX's by a published tag: the tag stands
             (root / "manifest.json").write_text(json.dumps(dict(
                 labels_csv="labels.csv", labels_sha256=labels.sha256(root / "labels.csv"),
                 sources=[dict(url="https://example.com/list", fetched_at="2026-11-03T00:00:00Z",
@@ -198,8 +203,11 @@ tags:
                                  csv.DictReader((root / "out" / name).read_text(encoding="utf-8").splitlines())]
             self.assertEqual(read("labels.csv"), [(ADDRESS, "Huobi")])
             self.assertEqual(read("labels_reported.csv"), [(tagged, "BingX")])
-            self.assertEqual(sorted(read("labels_extended_resolved.csv")), sorted([(ADDRESS, "Huobi"), (tagged, "BingX")]))
+            self.assertEqual(read("labels_inferred.csv"), [(heir, "Huobi")])
+            self.assertEqual(sorted(read("labels_extended_resolved.csv")),
+                             sorted([(ADDRESS, "Huobi"), (tagged, "BingX"), (heir, "Huobi")]))
             self.assertEqual((counts["entities"], counts["optional_reported_tier"]["unique_addresses"]), (1, 1))
+            self.assertEqual(counts["inferred_tier"], dict(unique_addresses=1, overruled_by_a_list=1))
 
 
 if __name__ == "__main__":

@@ -118,6 +118,47 @@ class InferTests(unittest.TestCase):
         everything = self.infer("db", "hidden", "--holdout-share", "1")
         self.assertEqual({entity for entity, _, _, _ in everything.values()}, {"!Custodian"})
 
+    def test_accepted_claims_become_a_supplement_and_lapse_when_no_longer_claimed(self):
+        import address_coverage_labels as labels
+        import landscape_owners as owners
+        raw = bytes.fromhex("01000000" "01" + "00" * 32 + "00000000" "00" "ffffffff" "01" "e803000000000000" "01" "51" "00000000")
+        txid = owners.parse_tx(raw)[0]
+        heir, other = "3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy", "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"
+
+        def claims(status):
+            row = dict(entity="Kraken", method="onchain_hot_wallet_succession", hop=None, seed_tier=None, seed_address=None,
+                       via_address=None, witness_txid=txid, witness_height=916831, strength=322393, txs=26706,
+                       first_height=916828, last_height=976199, sats_spent=5, sats_received=7)
+            pq.write_table(pa.Table.from_pylist([dict(row, address=heir, status=status),
+                                                 dict(row, address=other, status="candidate")]), self.root / "claims.parquet")
+
+        def get(url, path, headers=None, redirects=True, data=None):
+            fetched.append(url)
+            path.write_text(raw.hex() if url.endswith(f"/{txid}/hex") else "00")
+            return 200, {}
+
+        (self.root / "run.json").write_text(json.dumps(dict(
+            created="2026-11-17T03:42:00+00:00", script_sha256="s", labels_sha256="l", negatives_sha256=None,
+            database=dict(low=916828, high=976201), arguments=dict(start=None, end=None))))
+        common = ["accept", "--claims", str(self.root / "claims.parquet"), "--run", str(self.root / "run.json")]
+        fetched = []
+        claims("proposed")
+        with mock.patch("landscape_owners_sources.http_get", get):
+            self.assertEqual(infer.main([*common, "--address", heir, "--out", str(self.root / "first")]), 0)
+            with self.assertRaisesRegex(SystemExit, "0 accepted or proposed claims"):  # a candidate is not a claim to accept
+                infer.main([*common, "--address", other, "--out", str(self.root / "refused")])
+            rows, manifest = labels.load_supplement(self.root / "first" / "inferred_supplement.json")
+            claims("candidate")  # a later run no longer proposes it
+            self.assertEqual(infer.main([*common, "--carry", str(self.root / "first" / "inferred_supplement.json"),
+                                         "--out", str(self.root / "second")]), 0)
+        self.assertEqual(fetched, [f"https://mempool.space/api/tx/{txid}/hex"])
+        self.assertEqual([(row["address"], row["entity"], row["confidence"], row["evidence_type"], row["observed_date"]) for row in rows],
+                         [(heir, "Kraken", "inferred_onchain", "onchain_hot_wallet_succession", "2026-11-17")])
+        self.assertIn("In blocks 916828 to 976201 322393 addresses attributed to Kraken consolidate into it", rows[0]["historical_note"])
+        self.assertEqual(manifest["sources"][0]["claim"]["strength"], 322393)
+        self.assertEqual(json.loads((self.root / "second" / "inferred_supplement.json").read_text())["dropped"],
+                         [dict(address=heir, entity="Kraken", reason="this run no longer claims it")])
+
     def test_ingest_in_steps_reruns_and_reorganisations_match_one_pass(self):
         self.ingest("whole", "one", "two")
         self.ingest("steps", "one")

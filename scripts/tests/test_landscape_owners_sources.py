@@ -536,7 +536,8 @@ class CoverageTests(unittest.TestCase):
             catalog.mkdir()
             research.mkdir()
             resolved = [row(A, "OKX", "service_disclosure", "2026-01-05"), row(A, "OKX", "third_party_exact_tag", "2021-01-01"),
-                        row(C, "Kraken", "third_party_exact_tag", "2020-02-02")]
+                        row(C, "Kraken", "third_party_exact_tag", "2020-02-02"),
+                        row(E, "Kraken", "onchain_hot_wallet_succession", "2026-11-17")]
             conflicts = [row(D, "OKX", "service_disclosure", "2026-03-05"), row(D, "Binance", "service_disclosure", "2026-03-01")]
             labels.write_csv(catalog / "labels_extended.csv", resolved + conflicts)
             labels.write_csv(catalog / "labels_extended_resolved.csv", resolved)
@@ -558,12 +559,14 @@ class CoverageTests(unittest.TestCase):
         self.assertEqual((okx["by_evidence_type"], okx["snapshot_months"], okx["snapshot_gaps"], okx["script_types"]),
                          ({"service_disclosure": 1, "third_party_exact_tag": 1}, ["2026-01", "2026-03"], ["2026-02"], {"P2PKH": 1}))
         kraken = next(item for item in result["entities"] if item["entity"] == "Kraken")
-        self.assertEqual((kraken["reported_only_addresses"], kraken["operator_first_observed"]), (1, None))
+        self.assertEqual((kraken["addresses"], kraken["reported_only_addresses"], kraken["inferred_only_addresses"],
+                          kraken["operator_first_observed"]), (2, 1, 1, None))
         self.assertEqual([(item["address"], len(item["evidence"])) for item in result["conflicts"]], [(D, 2)])
         self.assertEqual([item["custodian"] for item in result["custodian_exclusions"]], ["Ceffu"])
         self.assertEqual([item["name"] for item in result["candidates_without_addresses"]], ["Upbit"])
         self.assertEqual(counts, dict(entities=3, conflicts=1, candidates_without_addresses=1))
-        self.assertIn("| OKX | 1 | 1 | 0 |", markdown)
+        self.assertIn("| OKX | 1 | 1 | 0 | 0 |", markdown)
+        self.assertIn("| Kraken | 2 | 0 | 1 | 1 |", markdown)
 
 
 if __name__ == "__main__":

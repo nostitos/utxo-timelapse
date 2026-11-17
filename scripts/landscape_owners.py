@@ -9,7 +9,7 @@
                    Bitcoin Core REST transactions, verified against Fulcrum's listunspent
   build            records cut at a landscape tip -> owner dataset read by the replay worker
 
-No clustering: only the listed addresses are followed. Standard library only, apart
+No clustering: only the catalog's addresses are followed. Standard library only, apart
 from the address decoding shared with address_coverage_labels.py (which needs PyYAML).
 """
 from __future__ import annotations
@@ -51,7 +51,8 @@ REORG_DEPTH = 6            # cached history this close to the previous tip is fe
 REST_RETRY_SECONDS = 900   # long enough to restart a dropped tunnel
 FLAG_ITEMS = 4_000_000     # histories this long approach Fulcrum's MAX_HISTORY of 5,000,000
 RECORD_FIELDS = ("txid", "vout", "address", "entity", "created", "spent", "sats")
-METHOD = ("Exact listed addresses only, no clustering. Every output paying them is traced from "
+METHOD = ("Exact addresses only: those a list names and the wallets accepted from on-chain inference, each "
+          "counted by its evidence. Nothing is clustered here. Every output paying them is traced from "
           "Fulcrum's address history and Bitcoin Core's transactions, and the unspent set is "
           "checked against Fulcrum's listunspent.")
 

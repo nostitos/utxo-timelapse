@@ -1,9 +1,9 @@
 # Inferred exchange addresses (research)
 
 `scripts/landscape_owners_infer.py` finds addresses that the chain ties to an exchange the label
-catalog already knows. Its claims are a third kind of evidence, weaker than a published list, and they
-stay out of the catalog and the Owners view: the tool writes them beside the catalog for review. The
-plan, the validation bars and the open decisions are in
+catalog already knows. Its claims are a third kind of evidence, weaker than a published list. The tool
+writes them beside the catalog for review, and only the ones a person accepts reach the catalog and the
+Owners view (Accepting a claim, below). The plan, the validation bars and the open decisions are in
 [landscape-owner-discovery-plan.md](landscape-owner-discovery-plan.md); the catalog itself is described in
 [landscape-owners.md](landscape-owners.md).
 
@@ -91,6 +91,27 @@ range), `summary.json` (transactions by the strongest evidence that touches them
 `heirs.csv`, `mixed.csv`, `validation.json` for a holdout, and `run.json` (arguments, script and label
 hashes, the ingested files, counts, and seconds and peak memory per stage). Claims, like addresses and
 catalogs, are never committed.
+
+## Accepting a claim
+
+A claim reaches the catalog only when someone names its address:
+
+```sh
+"$PY" scripts/landscape_owners_infer.py accept --claims "$RUN/claims.parquet" --run "$RUN/run.json" \
+  --address <address> --out "$OWNERS/labels-$DATE/research/inferred"
+```
+
+`accept` takes an address with exactly one `accepted` or `proposed` claim, archives its witness
+transaction from mempool.space, checks the bytes against the txid, and writes `inferred_labels.csv` and
+`inferred_supplement.json`, which the label script loads like any source's supplement. The row carries
+the claim's method as its evidence type, the confidence `inferred_onchain`, and a note with the block
+range, the count behind the claim and the witness. The entity lights it once its spec entry lists the
+evidence type. `--carry <earlier inferred_supplement.json>` keeps earlier acceptances that the current run
+still claims for the same entity and records the others under `dropped`, so an acceptance lapses when
+its evidence does.
+
+Accepted on 16 November 2026: Binance's hot wallet `bc1qhp7n…` and Kraken's `bc1qx9n8…`, both by
+succession. Common-input and sweep claims are not accepted yet.
 
 ## Keeping it current
 

@@ -10,7 +10,8 @@
         "service_disclosure",
         "service_disclosure_via_graphsense",
         "third_party_exact_tag_via_graphsense",
-        "third_party_exact_tag"
+        "third_party_exact_tag",
+        "onchain_hot_wallet_succession"
       ]
     },
     {
@@ -1148,7 +1149,8 @@
       "catalogEntity": "Kraken",
       "evidenceTypes": [
         "third_party_exact_tag",
-        "third_party_exact_tag_via_graphsense"
+        "third_party_exact_tag_via_graphsense",
+        "onchain_hot_wallet_succession"
       ]
     },
     {

@@ -1699,12 +1699,13 @@ def coverage_report(catalog: Path, registry: Path, research: Path, out: Path) ->
         for row in kept:
             by_type[row["evidence_type"]].add(row["address"])
         operator = set().union(*[by_type[kind] for kind in OPERATOR_TYPES if kind in by_type])
+        listed = set().union(*[found for kind, found in by_type.items() if not kind.startswith("onchain_")])
         dates = sorted(row["observed_date"] for row in kept)
         operator_dates = sorted(row["observed_date"] for row in kept if row["evidence_type"] in OPERATOR_TYPES)
         hosts = Counter(f"{row['evidence_type']} {urllib.parse.urlsplit(row['source']).hostname}" for row in kept)
         report.append(dict(
             entity=name, addresses=len(entity["addresses"]), operator_addresses=len(operator),
-            reported_only_addresses=len(entity["addresses"] - operator),
+            reported_only_addresses=len(listed - operator), inferred_only_addresses=len(entity["addresses"] - listed),
             by_evidence_type={kind: len(found) for kind, found in sorted(by_type.items())},
             conflicting_addresses=len(conflicted.get(name, ())),
             first_observed=dates[0] if dates else None, last_observed=dates[-1] if dates else None,
@@ -1761,17 +1762,19 @@ def coverage_markdown(result: dict) -> str:
         return str(value if value not in (None, "") else "–").replace("|", "/")
 
     lines = [f"# Exchange address coverage, {result['generated_at'][:10]}", "",
-             f"Catalog: {result['catalog']}. Exact listed addresses only; a listing is not proof of control "
+             f"Catalog: {result['catalog']}. Exact addresses only; a listing is not proof of control "
              "before or after it. Operator means service_disclosure, service_disclosure_via_graphsense or "
-             "service_disclosure_via_aggregator evidence; reported only means third-party tags alone.", "",
-             "| Entity | Addresses | Operator | Reported only | By evidence type | First–last observed | "
-             "Snapshot months | Gaps | Script types | Sources |", "|" + "---|" * 10]
+             "service_disclosure_via_aggregator evidence; reported only means third-party tags alone; inferred only "
+             "means an accepted on-chain inference that no list names (docs/landscape-owner-inference.md).", "",
+             "| Entity | Addresses | Operator | Reported only | Inferred only | By evidence type | First–last observed | "
+             "Snapshot months | Gaps | Script types | Sources |", "|" + "---|" * 11]
     for item in result["entities"]:
         if not item["addresses"]:
             continue
         months = item["snapshot_months"]
         lines.append("| " + " | ".join(cell(value) for value in (
             item["entity"], item["addresses"], item["operator_addresses"], item["reported_only_addresses"],
+            item["inferred_only_addresses"],
             ", ".join(f"{kind} {count}" for kind, count in item["by_evidence_type"].items()),
             f"{item['first_observed']} – {item['last_observed']}",
             f"{len(months)} ({months[0]} – {months[-1]})" if months else "",
