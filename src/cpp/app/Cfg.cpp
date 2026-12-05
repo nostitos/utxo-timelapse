@@ -116,6 +116,11 @@ auto parseCfg(std::filesystem::path const& cfgFile) -> Cfg {
     } catch (...) {
         cfg.allowBlkFileTruncate = false;
     }
+    try {
+        cfg.utxoToChangeEndHeight = static_cast<uint32_t>(load<uint64_t>(data, "utxoToChangeEndHeight"));
+    } catch (...) {
+        cfg.utxoToChangeEndHeight = 0;
+    }
 
     // Optional X-axis mode settings (for logarithmic compression)
     try {

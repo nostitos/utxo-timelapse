@@ -22,10 +22,12 @@ jobs:
           cache: pip
           cache-dependency-path: requirements-dev.txt
       - name: Install FFmpeg 9.0 and the Python packages
-        # Production runs a current FFmpeg; Ubuntu's 6.1 muxes the HEVC fixtures with other decode times.
+        # Production runs FFmpeg 9.0 (9.0.2 on the Mac); Ubuntu's 6.1 and 9.1 mux the HEVC fixtures with other
+        # decode times. BtbN's latest release has dropped 9.0, so this pins a dated build; BtbN prunes old
+        # autobuilds, so pick a newer one with a 9.0 asset when this one disappears.
         run: |
           mkdir -p "$RUNNER_TEMP/ffmpeg"
-          curl -fsSL https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.0-latest-linux64-gpl-9.0.tar.xz | tar -xJ -C "$RUNNER_TEMP/ffmpeg" --strip-components=1
+          curl -fsSL https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-11-27-12-42/ffmpeg-n9.0.2-982-g836df4e858-linux64-gpl-9.0.tar.xz | tar -xJ -C "$RUNNER_TEMP/ffmpeg" --strip-components=1
           echo "$RUNNER_TEMP/ffmpeg/bin" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/ffmpeg/bin/ffmpeg" -version | head -1
           pip install -r requirements-dev.txt

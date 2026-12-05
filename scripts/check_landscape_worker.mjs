@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import worker, { rowRange, contentSecurityPolicy, ROWS } from '../cloudflare/utxo-landscape-worker/src/index.js';
+import { dataLoader, POINTER_KEY } from '../cloudflare/utxo-landscape-worker/src/data.js';
 import { parseRange } from '../cloudflare/utxo-video-worker/src/r2_object.js';
 import { RELEASE } from '../cloudflare/utxo-landscape-worker/src/release.js';
 import { importMapHash } from '../landscape/tools/csp-hash.mjs';
@@ -680,7 +681,8 @@ async function workerWith(owners, retainedOwnersIds) {
   writeFileSync(join(dir, 'release.js'), 'import { RELEASE as REAL } from ' + JSON.stringify(new URL('release.js', src).href) + ';\n' +
     'export const RELEASE = Object.freeze({ ...REAL, owners: ' + (owners ? 'Object.freeze(' + JSON.stringify(owners) + ')' : 'null') +
     ', retainedOwnersIds: Object.freeze(' + JSON.stringify(retainedOwnersIds) + ') });\n');
-  const code = readFileSync(new URL('index.js', src), 'utf8').replaceAll("from '../../", "from '" + new URL('../../', src).href);
+  const code = readFileSync(new URL('index.js', src), 'utf8').replaceAll("from '../../", "from '" + new URL('../../', src).href)
+    .replace("from './data.js'", "from '" + new URL('data.js', src).href + "'");
   writeFileSync(join(dir, 'index.js'), code);
   const loaded = (await import(pathToFileURL(join(dir, 'index.js')).href)).default;
   rmSync(dir, { recursive: true, force: true });
@@ -766,6 +768,82 @@ await check('owner allowlist: unknown ids, files and traversal never reach R2', 
   }
   assert.equal((await req('/dataset/' + OWNER + '/owners.json', {}, published)).status, 404, 'owner ids are not dataset ids');
   assert.deepEqual(r2, before);
+});
+
+// The R2 pointer landscape/current.json (src/data.js), written by scripts/landscape_node_update.py.
+const NEXT_TIP = RELEASE.dataset.tip + 4000;
+const NEXT = 'd' + NEXT_TIP + '-20261205';
+const pointer = (serial, id = NEXT, tip = NEXT_TIP, retained = [ID]) =>
+  ({ format: 'utxo-landscape-current-1', serial, updatedUtc: '2026-12-05T00:00:00Z', dataset: { id, tip }, retainedDatasetIds: retained });
+
+await check('pointer loader: absent, valid, cached for a minute, last good kept on errors', async () => {
+  let clock = 0;
+  let reads = 0;
+  let stored = null;
+  const bucket = { async get(key) {
+    assert.equal(key, POINTER_KEY);
+    reads++;
+    if (stored instanceof Error) throw stored;
+    return stored === null ? null : { json: async () => (typeof stored === 'string' ? JSON.parse(stored) : stored) };
+  } };
+  const load = dataLoader(RELEASE, { now: () => clock });
+  const e = { VIDEO_BUCKET: bucket };
+  let d = await load(e);
+  assert.deepEqual([d.dataset.id, d.serial, d.cacheTag], [ID, 0, RELEASE.version], 'no pointer: release.js');
+  assert.deepEqual(d.datasetIds, [ID, ...RELEASE.retainedDatasetIds]);
+  stored = pointer(1);
+  clock = 59000;
+  assert.equal((await load(e)).dataset.id, ID, 'read at most once a minute');
+  assert.equal(reads, 1);
+  clock = 60001;
+  d = await load(e);
+  assert.deepEqual(d.dataset, { id: NEXT, tip: NEXT_TIP });
+  assert.equal(d.cacheTag, RELEASE.version + '~' + NEXT);
+  assert.deepEqual(d.datasetIds, [NEXT, ID, ...RELEASE.retainedDatasetIds], 'every release.js dataset stays servable, once');
+  for (const bad of ['{', { ...pointer(2), format: 'x' }, pointer(0), pointer(3, 'd1-20261205', 2), pointer(4, NEXT, NEXT_TIP, ['../x']), new Error('R2 down')]) {
+    stored = bad;
+    clock += 60001;
+    assert.equal((await load(e)).dataset.id, NEXT, 'the last good pointer keeps serving: ' + JSON.stringify(bad && bad.message || bad).slice(0, 60));
+    const n = reads;
+    clock += 4000;
+    await load(e);
+    assert.equal(reads, n, 'no retry within 5 s');
+    clock += 1001;
+    await load(e);
+    assert.equal(reads, n + 1, 'retried after 5 s');
+  }
+  const fresh = dataLoader(RELEASE, { now: () => clock });
+  assert.equal((await fresh({ VIDEO_BUCKET: bucket })).dataset.id, ID, 'an error before any pointer serves release.js');
+  stored = null;
+  clock += 60001;
+  assert.equal((await load(e)).dataset.id, ID, 'removing the pointer returns to release.js');
+});
+
+await check('pointer in the Worker: index, dataset files, cell and lookup tip follow it', async () => {
+  const NP = 'landscape/' + NEXT + '/';
+  objects.set(NP + 'manifest.json', enc.encode(MANIFEST));
+  objects.set(NP + 'chunks.json', enc.encode(CHUNKS));
+  objects.set(NP + 'rows.bin', rowsBytes);
+  objects.set(POINTER_KEY, enc.encode(JSON.stringify(pointer(7))));
+  try {
+    const w = await workerWith(RELEASE.owners, RELEASE.retainedOwnersIds); // a fresh isolate reads the pointer
+    const body = await (await req('/dataset/index.json', {}, w)).json();
+    assert.equal(body.version, RELEASE.version);
+    assert.deepEqual(body.current, { id: NEXT, url: '/dataset/' + NEXT + '/', tip: NEXT_TIP });
+    assert.deepEqual(body.datasets.map((d) => d.id), [NEXT, ID, ...RELEASE.retainedDatasetIds]);
+    for (const id of [NEXT, ID]) assert.equal((await req('/dataset/' + id + '/manifest.json', {}, w)).status, 200, id);
+    assert.equal((await req('/dataset/' + NEXT + '/chunks/00001.bin', {}, w)).status, 200, 'shared chunk');
+    assert.equal((await req('/dataset/d1-20261205/manifest.json', {}, w)).status, 404, 'an id neither names');
+    const col = Math.ceil((RELEASE.dataset.tip + 1) / 64); // past release.js's tip, within the pointer's
+    const empty = 2071;
+    assert.equal((await req('/api/landscape/cell?block=1&col=' + col + '&row=' + empty)).status, 400, 'release.js tip');
+    const cell = await req('/api/landscape/cell?block=1&col=' + col + '&row=' + empty, {}, w);
+    assert.equal(cell.status, 200, 'pointer tip');
+    assert.ok([...cacheStore.keys()].some((k) => k.includes('col=' + col) && k.endsWith('__release=' + RELEASE.version + '~' + NEXT)), 'cached under the dataset');
+    assert.equal((await req('/api/landscape/cell?block=1&col=' + Math.ceil((NEXT_TIP + 1) / 64) + '&row=' + empty, {}, w)).status, 400, 'past the pointer tip');
+  } finally {
+    objects.delete(POINTER_KEY);
+  }
 });
 
 console.log(passed + ' checks passed');

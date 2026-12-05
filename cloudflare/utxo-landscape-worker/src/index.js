@@ -8,8 +8,10 @@
 // transaction lookups (/api/landscape/tx and /api/landscape/txid), which reuse its Bitcoin
 // lookup code up to this dataset's tip. The guide's film, too large for a static asset, comes
 // from the same bucket
-// (landscape/guide/film/… at /guide/film/…). See README.md.
+// (landscape/guide/film/… at /guide/film/…). The current dataset is the one the R2 object
+// landscape/current.json names (data.js), or release.js's without it. See README.md.
 import { RELEASE } from './release.js';
+import { dataLoader, dataRelease } from './data.js';
 import { lifecycleJson } from '../../utxo-video-worker/src/history.js';
 import { CONFIG } from '../../utxo-video-worker/src/mapping.js';
 import { serveObject, parseRange, etagMatches } from '../../utxo-video-worker/src/r2_object.js';
@@ -39,8 +41,11 @@ const CONTENT_TYPES = { json: 'application/json', bin: 'application/octet-stream
 // Snapshots stay octet-stream: they are read in ranges (206), which are never compressed.
 const COMPRESSED_FILE = /^(?:chunks\/\d{5}\.bin|blocktimes-delta\.bin)$/;
 
-export function datasetIds() {
-  return [RELEASE.dataset.id, ...RELEASE.retainedDatasetIds];
+const loadData = dataLoader(RELEASE);
+
+/** Servable dataset ids: the current one first (data: a dataRelease, release.js's by default). */
+export function datasetIds(data = dataRelease(RELEASE)) {
+  return data.datasetIds;
 }
 
 export function ownersIds() {
@@ -105,13 +110,13 @@ function serveFile(request, env, ctx, key, file) {
   return serveObject(request, env, ctx, key, { contentType, secure: securityHeaders });
 }
 
-function datasetIndex() {
-  const current = RELEASE.dataset;
+function datasetIndex(data) {
+  const current = data.dataset;
   return {
     format: 'utxo-landscape-index-1',
     version: RELEASE.version,
     current: { id: current.id, url: '/dataset/' + current.id + '/', tip: current.tip },
-    datasets: datasetIds().map((id) => ({ id, url: '/dataset/' + id + '/' })),
+    datasets: datasetIds(data).map((id) => ({ id, url: '/dataset/' + id + '/' })),
   };
 }
 
@@ -144,11 +149,11 @@ async function datasetKey(env, id, file) {
 // ---- cell lifecycle API -------------------------------------------------------------------
 
 let rowsPromise = null;
-/** minAmt[r] of the current dataset (landscape/<id>/rows.bin): the compiled C++ row table. */
-async function rowTable(env) {
+/** minAmt[r] from a dataset's landscape/<id>/rows.bin: the compiled C++ row table, the same in every dataset. */
+async function rowTable(env, id) {
   if (!rowsPromise) {
     rowsPromise = (async () => {
-      const object = await env.VIDEO_BUCKET.get('landscape/' + RELEASE.dataset.id + '/rows.bin');
+      const object = await env.VIDEO_BUCKET.get('landscape/' + id + '/rows.bin');
       if (!object) throw new Error('rows.bin is unavailable');
       const buffer = await object.arrayBuffer();
       if (buffer.byteLength !== ROWS * 8) throw new Error('bad rows.bin length');
@@ -173,22 +178,22 @@ export function rowRange(minAmt, r) {
   return hi >= lo ? [lo, hi] : null;
 }
 
-/** {block, col, row} of a cell request, block at most the history's last, or {error}. */
-export function cellQuery(url) {
+/** {block, col, row} of a cell request, block at most the history's last, or {error}; tip is the dataset's. */
+export function cellQuery(url, tip = RELEASE.dataset.tip) {
   const raw = ['block', 'col', 'row'].map((n) => url.searchParams.get(n));
   if (raw.some((v) => v === null || !/^\d{1,10}$/.test(v))) return { error: 'block, col, row must be non-negative integers' };
   const [block, col, row] = raw.map(Number);
-  if (col >= Math.ceil((RELEASE.dataset.tip + 1) / BLOCKS_PER_COLUMN)) return { error: 'col outside the landscape' };
+  if (col >= Math.ceil((tip + 1) / BLOCKS_PER_COLUMN)) return { error: 'col outside the landscape' };
   if (row >= ROWS) return { error: 'row outside the landscape' };
   return { block: Math.min(block, CONFIG.numBlocks - 1), col, row };
 }
 
-export async function cellResponse({ block, col, row }, env) {
+export async function cellResponse({ block, col, row }, env, id = RELEASE.dataset.id) {
   const tip = CONFIG.numBlocks - 1; // the history's last block, which a 3D-only update passes
   const h1 = col * BLOCKS_PER_COLUMN;
   const h2 = Math.min(h1 + BLOCKS_PER_COLUMN - 1, tip);
   const lead = { col, row };
-  const sats = rowRange(await rowTable(env), row);
+  const sats = rowRange(await rowTable(env, id), row);
   if (!sats) return json({ ...lead, blockRange: null, satRange: null, count: 0, utxos: [] });
   if (h1 > tip) return json({ ...lead, block, cutoffBlock: tip, blockRange: null, satRange: sats, count: 0, utxos: [] });
   return lifecycleJson(env, { block, heights: [h1, h2], sats, row, lead });
@@ -218,13 +223,13 @@ tokenBucket.entries = new Map();
 const rateLimited = () => respond(JSON.stringify({ error: 'rate limited' }), 429, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'Retry-After': '1' });
 
 /**
- * A transaction lookup (ui/tx.js), cached for 30 days under the release, so a new tip refreshes
- * what counts as unspent. key is the validated query; only a lookup that misses the cache
- * spends a token of kind.
+ * A transaction lookup (ui/tx.js), cached for 30 days under the release and dataset (tag), so a new
+ * tip refreshes what counts as unspent. key is the validated query; only a lookup that misses the
+ * cache spends a token of kind.
  */
-async function cachedLookup(request, ctx, key, produce, kind = 'tx', env = null) {
+async function cachedLookup(request, ctx, key, produce, kind, env, tag) {
   const cache = globalThis.caches && caches.default;
-  const cacheKey = new Request(new URL('/api/landscape/' + key + '&__release=' + RELEASE.version, request.url).toString(), { method: 'GET' });
+  const cacheKey = new Request(new URL('/api/landscape/' + key + '&__release=' + tag, request.url).toString(), { method: 'GET' });
   if (cache) {
     const hit = await cache.match(cacheKey);
     if (hit) return respond(hit.body, hit.status, Object.fromEntries(hit.headers));
@@ -238,18 +243,18 @@ async function cachedLookup(request, ctx, key, produce, kind = 'tx', env = null)
   return respond(text, 200, headers);
 }
 
-async function cachedCell(request, env, ctx, url) {
-  const q = cellQuery(url);
+async function cachedCell(request, env, ctx, url, data) {
+  const q = cellQuery(url, data.dataset.tip);
   if (q.error) return json({ error: q.error }, 400);
   const cache = globalThis.caches && caches.default;
   // The validated query alone is the key: extra parameters and blocks past the history share one entry.
-  const keyUrl = new URL('/api/landscape/cell?block=' + q.block + '&col=' + q.col + '&row=' + q.row + '&__release=' + RELEASE.version, url);
+  const keyUrl = new URL('/api/landscape/cell?block=' + q.block + '&col=' + q.col + '&row=' + q.row + '&__release=' + data.cacheTag, url);
   const cacheKey = new Request(keyUrl.toString(), { method: 'GET' });
   if (cache) {
     const hit = await cache.match(cacheKey);
     if (hit) return respond(hit.body, hit.status, Object.fromEntries(hit.headers));
   }
-  const produced = await cellResponse(q, env);
+  const produced = await cellResponse(q, env, data.dataset.id);
   if (!produced.ok) return respond(produced.body, produced.status, Object.fromEntries(produced.headers));
   const text = await produced.text();
   const headers = { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=86400, s-maxage=86400' };
@@ -440,10 +445,10 @@ export async function handle(request, env, ctx) {
     return respond('User-agent: *\nAllow: /\nDisallow: /dataset/\nDisallow: /owners/\nDisallow: /api/\n', 200,
       { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'public, max-age=86400' });
   }
-  if (path === '/dataset/index.json') return json(datasetIndex());
+  if (path === '/dataset/index.json') return json(datasetIndex(await loadData(env)));
   if (path.startsWith('/dataset/')) {
     const m = /^\/dataset\/([^/]+)\/(.+)$/.exec(path);
-    if (!m || !DATASET_ID.test(m[1]) || !datasetIds().includes(m[1]) || !DATASET_FILE.test(m[2])) return notFound();
+    if (!m || !DATASET_ID.test(m[1]) || !DATASET_FILE.test(m[2]) || !datasetIds(await loadData(env)).includes(m[1])) return notFound();
     const key = await datasetKey(env, m[1], m[2]);
     return key ? serveFile(request, env, ctx, key, m[2]) : notFound();
   }
@@ -460,7 +465,7 @@ export async function handle(request, env, ctx) {
     if (request.method !== 'GET') return json({ error: 'method not allowed' }, 405);
     const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
     if (!tokenBucket(ip, 'cell', env)) return respond(JSON.stringify({ error: 'rate limited' }), 429, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'Retry-After': '1' });
-    return cachedCell(request, env, ctx, url);
+    return cachedCell(request, env, ctx, url, await loadData(env));
   }
   if (path === '/api/landscape/tx') {
     if (request.method !== 'GET') return json({ error: 'method not allowed' }, 405);
@@ -468,16 +473,18 @@ export async function handle(request, env, ctx) {
     if (q.error) return json({ error: q.error }, 400);
     // spends=0 leaves the spenders out: the node answers alone, several times faster (Follow a coin back).
     const partial = url.searchParams.get('spends') === '0';
+    const data = await loadData(env);
     return cachedLookup(request, ctx, 'tx?txid=' + q.txid + (partial ? '&spends=0' : ''),
-      () => txResponse(env, q, { tip: RELEASE.dataset.tip, latest: 'the latest block of this landscape', spends: !partial }), partial ? 'node' : 'tx', env);
+      () => txResponse(env, q, { tip: data.dataset.tip, latest: 'the latest block of this landscape', spends: !partial }), partial ? 'node' : 'tx', env, data.cacheTag);
   }
   if (path === '/api/landscape/txid') {
     if (request.method !== 'GET') return json({ error: 'method not allowed' }, 405);
     const [height, satoshi] = ['height', 'satoshi'].map((n) => url.searchParams.get(n) || '');
     // Malformed queries get txidResponse's own 400 without reaching mempool.space or the cache.
     if (!/^\d{1,10}$/.test(height) || !/^\d{1,16}$/.test(satoshi)) return respond(await (await txidResponse(url)).text(), 400, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    const data = await loadData(env);
     return cachedLookup(request, ctx, 'txid?height=' + Number(height) + '&satoshi=' + Number(satoshi),
-      () => txidResponse(url, RELEASE.dataset.tip, env), 'tx', env);
+      () => txidResponse(url, data.dataset.tip, env), 'tx', env, data.cacheTag);
   }
   if (path.startsWith('/api/')) return json({ error: 'not found' }, 404);
   if (path === '/explorer/' || path === '/explorer.html') {

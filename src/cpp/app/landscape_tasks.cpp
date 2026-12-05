@@ -688,6 +688,47 @@ TEST_CASE("landscape_state") {
         verifyShort.checkpoint.reset();
         CHECK(lsc::verifyDataset(verifyShort));
 
+        // A differential build from the shorter dataset writes only new files and equals the full build.
+        auto delta = build;
+        delta.out = dir.path / "delta";
+        delta.base = shorter.out;
+        lsc::buildDataset(delta);
+        auto const text = [](std::filesystem::path const& p) {
+            auto const b = lsc::readFileBytes(p);
+            return std::string(b.begin(), b.end());
+        };
+        CHECK(text(delta.out / "chunks.json") == text(build.out / "chunks.json"));
+        for (auto const* f : {"rows.bin", "blocktimes.bin", "blocktimes-delta.bin"}) {
+            CHECK(text(delta.out / f) == text(build.out / f));
+        }
+        auto const listed = [&](std::filesystem::path const& p) { // the snapshot list and tipTotals
+            auto const s = text(p / "manifest.json");
+            return s.substr(s.find("\"chunkBytesTarget\""), s.find("\"source\"") - s.find("\"chunkBytesTarget\""));
+        };
+        CHECK(listed(delta.out) == listed(build.out));
+        size_t written = 0;
+        size_t all = 0;
+        for (auto const* sub : {"chunks", "snapshots"}) {
+            for (auto const& f : std::filesystem::directory_iterator(build.out / sub)) {
+                ++all;
+                auto const d = delta.out / sub / f.path().filename();
+                if (std::filesystem::exists(d)) {
+                    CHECK(text(d) == text(f.path()));
+                    ++written;
+                }
+            }
+        }
+        CHECK(written > 0);
+        CHECK(written < all); // the base's files are not rewritten
+        auto deltaVerify = lsc::DeltaVerifyOptions{cfg, shorter.out, delta.out};
+        CHECK(lsc::verifyDelta(deltaVerify));
+        auto again = delta;
+        again.out = dir.path / "delta-again";
+        again.base = delta.out; // its tip is the BLK's last block: nothing to add
+        CHECK_THROWS(lsc::buildDataset(again));
+        tamperSnapshot(delta.out, "snapshots/0000299.bin", grid);
+        CHECK(!lsc::verifyDelta(deltaVerify));
+
         tamperSnapshot(build.out, "snapshots/0000299.bin", grid);
         CHECK(!lsc::verifyDataset(verify));
     }
@@ -716,6 +757,12 @@ TEST_CASE("landscape_build" * doctest::skip()) {
         }
         if (auto const t = optionalUint("-threads")) {
             o.threads = static_cast<unsigned>(*t);
+        }
+        if (auto const b = util::args::get("-base"); b && !b->empty()) {
+            o.base = *b;
+        }
+        if (auto const c = optionalUint("-checkBase")) {
+            o.checkBase = *c != 0;
         }
         lsc::buildDataset(o);
     } catch (std::exception const& e) {
@@ -756,6 +803,23 @@ TEST_CASE("landscape_verify" * doctest::skip()) {
         ok = lsc::verifyDataset(o);
     } catch (std::exception const& e) {
         LOG("landscape_verify FAILED: {}", e.what());
+    }
+    if (!ok) {
+        std::fflush(nullptr);
+        std::exit(1);
+    }
+}
+
+TEST_CASE("landscape_verify_delta" * doctest::skip()) {
+    auto ok = false;
+    try {
+        auto o = lsc::DeltaVerifyOptions();
+        o.cfg = buv::parseCfg(requiredArg("-cfg"));
+        o.base = requiredArg("-base");
+        o.data = requiredArg("-data");
+        ok = lsc::verifyDelta(o);
+    } catch (std::exception const& e) {
+        LOG("landscape_verify_delta FAILED: {}", e.what());
     }
     if (!ok) {
         std::fflush(nullptr);
