@@ -35,6 +35,7 @@ NODE_SSH = 'umbrel@192.168.8.234'
 SITE = 'https://bitcoinlandscape.com'
 USER_AGENT = 'utxo-landscape-local-update/1'
 DATASET_DIR = re.compile(r'^landscape_(\d+)$')
+CONTROL = f'/tmp/landscape-local-update-{os.getpid()}'
 
 
 class Stop(Exception):
@@ -85,8 +86,8 @@ def update_blk(args):
             'nodeChunkManifest': f'{NODE}/data/changes.blk1.chunks.json', 'nodeLock': f'{NODE}/data/.extract.lock',
             'localBlk': str(blk), 'localChunkManifest': str(manifest), 'localLock': str(args.data / '.blk-append.lock'),
             'runDir': str(run), 'nodeContainer': 'utxo-landscape-auto',
-            'sshArgv': ['sshpass', '-e', 'ssh', '-o', 'ConnectTimeout=30', '-o', 'PreferredAuthentications=password',
-                        '-o', 'PubkeyAuthentication=no', '-o', 'StrictHostKeyChecking=yes'],
+            # Every call goes through one connection: the node refuses new logins after a burst.
+            'sshArgv': ['ssh', '-o', 'ControlPath=' + CONTROL, '-o', 'ControlMaster=no', '-o', 'BatchMode=yes'],
             'remotePythonArgv': ['python3', '-'],
             'nodeInspectArgv': ['env', f'LANDSCAPE_NODE_DIR={NODE}', 'python3', f'{NODE}/repo/scripts/landscape_node_update.py', 'inspect'],
             'localImmutable': False, 'nodeImmutable': False}
@@ -94,8 +95,15 @@ def update_blk(args):
     chunks.atomic_save(spec_path, spec)
     # sshpass -e reads the node password from SSHPASS: never in argv, logs or files.
     env = {**os.environ, 'SSHPASS': Path(os.path.expanduser('~/.config/buv-node/ssh-password')).read_text().strip()}
-    for argv in (['prepare', '--manifest', str(spec_path)], ['apply', '--run', str(run)]):
-        subprocess.run([sys.executable, str(REPO / 'scripts/sync_blk_append.py'), *argv], env=env, check=True)
+    # A master connection that outlives this login (ControlPersist), for the sync's own ssh calls.
+    subprocess.run(['sshpass', '-e', 'ssh', '-o', 'ControlMaster=yes', '-o', 'ControlPersist=600', '-o', 'ControlPath=' + CONTROL,
+                    '-o', 'ConnectTimeout=30', '-o', 'PreferredAuthentications=password', '-o', 'PubkeyAuthentication=no',
+                    '-o', 'StrictHostKeyChecking=yes', '-o', 'ServerAliveInterval=30', NODE_SSH, 'true'], env=env, check=True)
+    try:
+        for argv in (['prepare', '--manifest', str(spec_path)], ['apply', '--run', str(run)]):
+            subprocess.run([sys.executable, str(REPO / 'scripts/sync_blk_append.py'), *argv], check=True)
+    finally:
+        subprocess.run(['ssh', '-o', 'ControlPath=' + CONTROL, '-O', 'exit', NODE_SSH], stderr=subprocess.DEVNULL)
     result = read_json(run / 'result.json')
     print(f'BLK {result["status"]}: {result["oldTip"]} -> {result["nextTip"]} (+{result["appendedBytes"]} bytes)')
     return result
