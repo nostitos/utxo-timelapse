@@ -52,6 +52,7 @@ For a landscape change, run only the browser checks it touches (`landscape/tests
 
 - Preserve unrelated dirty work and local artifacts.
 - Do not modify/delete chain data, checkpoints or full renders unless that operation is requested. Keep `allowBlkFileTruncate=false` for routine updates.
+- The 3D landscape updates itself twice a week from the Mac ([docs/landscape-auto-update.md](docs/landscape-auto-update.md)): it appends to the working BLK and advances the updater checkpoint that `landscape_auto/state.json` names, and it names the current dataset in the R2 object `landscape/current.json`, so a deploy no longer changes the dataset. Pause it (`touch "/Volumes/4T Data/buv_render/landscape_auto/paused"`) before a 2D update or any manual BLK work. It never refreshes owner data.
 - v3 checkpoints preserve original creation heights and zero-satoshi outputs; resume requires the matching BLK size, tail and chain hash. Legacy caveats are historical, not current behavior.
 - A node checkpoint does not save renderer state. Optional `rendererCheckpointLoad` resumes the separate exact ledger; without it, a later start frame requires replay. See `docs/append-optimization.md` for input binding and warm-up rules.
 - Epoch-mode remapping rebuilds exact surviving contributions from the alive ledger. Do not replace this with raster averaging. Renderer, HUD, cloud inverse mapping and the guide demonstration must agree at integer pixels.

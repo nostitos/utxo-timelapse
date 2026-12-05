@@ -29,8 +29,14 @@ add_executable(${PROJECT_NAME} "")
 # required for date to compile with tz.cpp
 #target_compile_options(${PROJECT_NAME} PRIVATE "-DHAS_UNCAUGHT_EXCEPTIONS=1" "-DHAS_REMOTE_API=0")
 
-# needs OpenCV
-find_package(OpenCV REQUIRED)
+# needs OpenCV: the HUD draws with core, imgproc and freetype. On Apple, where the unit directory
+# (OpenCVTest's highgui) is excluded, only those are linked, so Homebrew updates to OpenCV's codec
+# and video dependencies (OpenEXR, FFmpeg) cannot stop buv from loading.
+if(APPLE)
+    find_package(OpenCV REQUIRED COMPONENTS core imgproc freetype)
+else()
+    find_package(OpenCV REQUIRED)
+endif()
 MESSAGE(STATUS "OpenCV ${OpenCV_VERSION}")
 target_link_libraries(${PROJECT_NAME} ${OpenCV_LIBS})
 

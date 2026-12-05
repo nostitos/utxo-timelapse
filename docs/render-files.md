@@ -1,5 +1,7 @@
 # Current render and update files
 
+**December 4 automatic 3D updates:** twice a week the Mac extracts the new blocks, appends them to the working BLK and publishes a 3D dataset ([landscape-auto-update.md](landscape-auto-update.md)). The working BLK's tip, the updater checkpoint the next extraction resumes from and the current 3D dataset are in `landscape_auto/state.json`; the paths and tips in the tables below are those of November 4. The 2D video streams and the exact history still end at 974,310. Pause the schedule (`touch landscape_auto/paused`) before a 2D update, and set `blk` and `updater` in `state.json` to its sync's result afterwards.
+
 **November 4 3D-only update:** the working BLK and the 3D landscape (`d974621-20261104`) cover block 974,621; the 2D video streams and the exact history still end at 974,310, so the 3D inspector shows lifecycle details through 974,310. The next 2D update keeps 974,310 as its video and history old end, while its sync appends to the BLK from 974,621. See the [November 4 report](history/landscape-update-2026-11-04.md).
 
 **November 4 R2 change:** the 3D datasets share their snapshots and chunks at `landscape/blobs/<sha256>`, so the bucket holds 327.15 GB, and a 3D update stores only its new files. Publish with `scripts/landscape_r2_publish.py` as the [Worker README](../cloudflare/utxo-landscape-worker/README.md#publish-a-dataset) describes. See the [November 4 record](history/r2-shared-landscape-2026-11-04.md).
