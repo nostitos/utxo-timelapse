@@ -1,6 +1,6 @@
 // The current landscape dataset, named by the R2 object landscape/current.json (README.md: Automatic updates).
 //
-// scripts/landscape_auto_update.py writes the object after a new dataset has passed its checks, so a
+// scripts/landscape_node_update.py writes the object on the node after a new dataset has passed its checks, so a
 // new tip needs no deploy:
 //   {format: 'utxo-landscape-current-1', serial, updatedUtc, dataset: {id, tip}, retainedDatasetIds}
 // Without the object, release.js's dataset is current, as before. Each isolate reads it at most once a

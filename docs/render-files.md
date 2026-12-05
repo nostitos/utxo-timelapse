@@ -1,6 +1,6 @@
 # Current render and update files
 
-**December 4 automatic 3D updates:** twice a week the Mac extracts the new blocks, appends them to the working BLK and publishes a 3D dataset ([landscape-auto-update.md](landscape-auto-update.md)). The working BLK's tip, the updater checkpoint the next extraction resumes from and the current 3D dataset are in `landscape_auto/state.json`; the paths and tips in the tables below are those of November 4. The 2D video streams and the exact history still end at 974,310. Pause the schedule (`touch landscape_auto/paused`) before a 2D update, and set `blk` and `updater` in `state.json` to its sync's result afterwards.
+**December 2026 automatic 3D updates:** twice a week the node extracts the new blocks into its own BLK and publishes only the new 3D files ([landscape-auto-update.md](landscape-auto-update.md)); nothing runs on the Mac. The Mac's working BLK and local datasets follow with `scripts/landscape_local_update.py`, which appends the node BLK's suffix and clones unchanged dataset files. The tables below describe November 4. The 2D video streams and the exact history still end at 974,310.
 
 **November 4 3D-only update:** the working BLK and the 3D landscape (`d974621-20261104`) cover block 974,621; the 2D video streams and the exact history still end at 974,310, so the 3D inspector shows lifecycle details through 974,310. The next 2D update keeps 974,310 as its video and history old end, while its sync appends to the BLK from 974,621. See the [November 4 report](history/landscape-update-2026-11-04.md).
 

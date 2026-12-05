@@ -770,7 +770,7 @@ await check('owner allowlist: unknown ids, files and traversal never reach R2', 
   assert.deepEqual(r2, before);
 });
 
-// The R2 pointer landscape/current.json (src/data.js), written by scripts/landscape_auto_update.py.
+// The R2 pointer landscape/current.json (src/data.js), written by scripts/landscape_node_update.py.
 const NEXT_TIP = RELEASE.dataset.tip + 4000;
 const NEXT = 'd' + NEXT_TIP + '-20261205';
 const pointer = (serial, id = NEXT, tip = NEXT_TIP, retained = [ID]) =>

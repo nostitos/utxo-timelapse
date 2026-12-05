@@ -68,7 +68,7 @@ Record its `url`, `r2Key`, `bytes` and `sha256` under the film's `remote` entry 
 
 ## Publish a dataset
 
-Twice a week `scripts/landscape_auto_update.py` builds, checks and publishes a dataset for the node's tip and names it in `landscape/current.json`, with no deploy ([docs/landscape-auto-update.md](../../docs/landscape-auto-update.md)). The steps below are what it runs; by hand, run the driver (`landscape_auto_update.py run`) rather than these steps, so its state stays current.
+Twice a week the node publishes the new files of a dataset for its tip and names it in `landscape/current.json`, with no deploy (`scripts/landscape_node_update.py`, [docs/landscape-auto-update.md](../../docs/landscape-auto-update.md)). By hand, run it on the node (`landscape_node_update.py run`) rather than these steps. The steps below describe a full dataset built on the Mac.
 
 Datasets are immutable: each one gets a new prefix `landscape/d<tip>-<yyyymmdd>`. The upload scripts need boto3 (`python3 -m venv /tmp/landscape_r2_venv && /tmp/landscape_r2_venv/bin/pip install boto3`). The checksum variables keep every upload a plain single PUT whose ETag is the file's MD5.
 
@@ -104,7 +104,7 @@ The R2 object `landscape/current.json` names the current dataset, so a new tip n
 
 `src/data.js` reads it at most once a minute per Worker instance and checks it: a dataset id of the form `d<tip>-<yyyymmdd>` that starts with its own tip, a positive `serial` and valid retained ids. The dataset it names is current: `/dataset/index.json`, the cell API's column range and the transaction lookups' tip follow it, and cached cells and lookups are keyed by `version` and dataset. Its retained ids and every dataset `src/release.js` names stay servable. When the object is missing, `src/release.js`'s dataset is current, exactly as before the pointer. When it cannot be read or fails the check, the last good value keeps serving (`src/release.js`'s, retried every 5 s, before one has loaded), and the error is logged.
 
-`scripts/landscape_auto_update.py` writes it after the dataset has passed every check ([docs/landscape-auto-update.md](../../docs/landscape-auto-update.md)); `landscape_auto_update.py rollback` names the previous dataset again. While the object exists, `dataset` in `src/release.js` is only the fallback, so a deploy never changes the current dataset; `check_live_release.mjs` compares `X-Worker-Version`, which stays `version` from `src/release.js`.
+`scripts/landscape_node_update.py` writes it on the node after the dataset has passed every check ([docs/landscape-auto-update.md](../../docs/landscape-auto-update.md)); its `rollback` command names the previous dataset again. While the object exists, `dataset` in `src/release.js` is only the fallback, so a deploy never changes the current dataset; `check_live_release.mjs` compares `X-Worker-Version`, which stays `version` from `src/release.js`.
 
 ## Publish owner data
 

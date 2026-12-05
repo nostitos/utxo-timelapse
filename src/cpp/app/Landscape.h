@@ -326,6 +326,12 @@ struct BuildOptions {
     uint64_t snapshotIntervalBytes = kDefaultSnapshotIntervalBytes;
     uint64_t chunkBytes = kDefaultChunkBytes;
     unsigned threads = 0; // 0 = automatic
+    // Differential build: 'base' is a dataset directory holding at least manifest.json, chunks.json,
+    // blocktimes.bin and its tip snapshot. Only the new and changed chunks and snapshots are written to
+    // 'out', with all the metadata; the manifest lists every file, as a full build to the same tip
+    // would, and the base's chunk and snapshot settings apply. No history file is read.
+    std::optional<std::filesystem::path> base{};
+    bool checkBase = true; // rehash the base's chunks from the BLK first
 };
 void buildDataset(BuildOptions const& options);
 
@@ -342,5 +348,15 @@ struct VerifyOptions {
 };
 // Prints a summary; returns true when every check passed.
 auto verifyDataset(VerifyOptions const& options) -> bool;
+
+// Checks a differential build ('data', which needs only its new files) against its base: the base's
+// files are unchanged, every new file has its SHA-256, replaying the new chunks from the base's tip
+// snapshot gives every new snapshot and block time, and undoing them returns to the base's tip.
+struct DeltaVerifyOptions {
+    Cfg cfg{};
+    std::filesystem::path base{};
+    std::filesystem::path data{};
+};
+auto verifyDelta(DeltaVerifyOptions const& options) -> bool;
 
 } // namespace buv::landscape

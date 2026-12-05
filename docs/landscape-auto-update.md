@@ -1,88 +1,90 @@
 # Automatic 3D landscape updates
 
-Twice a week the Mac brings the 3D landscape at https://bitcoinlandscape.com/ up to the chain without anyone running it. A launchd agent starts [`scripts/landscape_auto_update.py`](../scripts/landscape_auto_update.py) on Mondays and Thursdays at 05:00 (Toronto time). When the node is at least 100 blocks ahead of the working BLK, it:
+The node keeps https://bitcoinlandscape.com/ current by itself, twice a week, and publishes only what changed. The container `utxo-landscape-auto` on the Umbrel node runs [`scripts/landscape_node_update.py`](../scripts/landscape_node_update.py) `serve`. On Mondays and Thursdays at 10:00 UTC (05:00 in Toronto, 06:00 in summer), when Bitcoin Core is at least 100 blocks ahead of the node's BLK, it runs five stages:
 
-1. **extract**: runs the v3 updater (`utxo_to_change`) on APFS clones of the working BLK and its updater checkpoint, against the node's Bitcoin Core REST port through an SSH tunnel, up to the node's tip minus 6 blocks (`utxoToChangeEndHeight`), so a short reorg cannot strand the checkpoint;
-2. **sync**: appends the new records to the working BLK with [`sync_blk_append.py`](../scripts/sync_blk_append.py), which first proves that the extraction's prefix equals the working BLK;
-3. **build**: `landscape_build` writes a new dataset `landscape_<tip>/`;
-4. **totals**: checks that the coins in the set grew by exactly the block subsidy since the current dataset;
-5. **verify**: `landscape_verify` with `-historyBlocks=210000,630000,974310`;
-6. **publish**: uploads the new files to R2 without the manifest, checks every file, then uploads the manifest and checks again;
-7. **release**: names the dataset in the R2 object `landscape/current.json`, which the landscape Worker reads within a minute, and waits until all four hostnames name it and serve its manifest;
-8. **retain**: deletes superseded local copies when `retention` is on (see Disk).
+1. **extract**: the v3 updater (`utxo_to_change`) appends the new blocks to the node's BLK and moves its checkpoint, in `/home/umbrel/utxo-landscape-auto/data/`, up to the tip less 6 blocks (`utxoToChangeEndHeight`), so a short reorg cannot strand the checkpoint. The updater needs 9 to 14 GiB, mostly to hold the checkpoint. When less than 15 GiB is available, the driver first stops Mempool's API (`mempool_api_1`), then Fulcrum (`fulcrum_fulcrum_1`, allowing it 10 minutes to stop cleanly), and starts them again as soon as the updater exits. Meanwhile the landscape Worker's transaction lookups use mempool.space.
+2. **build**: `landscape_build -base=` starts from the published dataset's tip snapshot and writes only the files that changed: the rewritten last chunk, the new chunks, the new scheduled snapshots and the new tip snapshot, plus the metadata. Chunk boundaries and the snapshot schedule depend only on the BLK's offsets, and a snapshot's bytes only on its block, so the result equals a full build to the same tip. First it rehashes, from the node's BLK, every chunk the new dataset shares with the published one.
+3. **check**: `landscape_verify_delta` checks that the published files are unchanged and that every new file has its SHA-256. It replays the new chunks from the published tip snapshot to every new snapshot and block time, then undoes them back to the published tip. The driver then compares the tip hash with Bitcoin Core's and the growth of the coin total with the block subsidy.
+4. **publish**: [`landscape_r2_publish.py`](../scripts/landscape_r2_publish.py) uploads only the files R2 lacks, then checks that every file the dataset names is under `landscape/blobs/`, and uploads the manifest last. The metadata in R2 must equal the local files (size and MD5).
+5. **release**: names the dataset in the R2 object `landscape/current.json`, which the landscape Worker reads within a minute, and waits until all four hostnames name it and serve its manifest.
 
-The 2D explorer's video and history, the owner data (`o974481-20261104`) and the coinjoin types are not part of it. The cell inspector keeps showing lifecycle details through block 974,310, where the history ends, and the Owners view keeps lighting outputs as they stood at block 974,481.
+Nothing runs on the Mac, and nothing is deployed. The 2D explorer's video and history, the owner data (`o974481-20261104`) and the coinjoin types are not part of it. The cell inspector keeps showing lifecycle details through block 974,310, where the history ends, and the Owners view keeps lighting outputs as they stood at block 974,481.
 
-Extraction runs on the Mac, so the node only serves blocks and its memory does not matter. The updater's peak is 9 to 14 GiB, mostly the checkpoint's 376 million entries; the Mac has 64 GB.
+On real data, a differential build from the 974,481 dataset to 974,621 wrote the same 4 new files (96 MB) as the full November 4 build, byte for byte, with an identical `chunks.json` and identical manifest fields. The replay took 0.3 s; rehashing the 18.6 GB of shared chunks took the rest of its 137 s on the Mac's external drive.
 
 ## Gates
 
-A failed gate stops the run before anything is published, and the site keeps serving the current dataset.
+A failed gate stops the run before the pointer moves, and the site keeps serving the current dataset.
 
 | Gate | Stops the run when |
 |---|---|
-| `buv` | the binary does not load (a Homebrew update broke a library it links) |
-| `node` | the tunnel or REST does not answer, or Bitcoin Core is not synced |
-| `disk`, `memory` | fewer than 110 GiB are free on the 4T drive, or fewer than 8 GiB of memory are available |
-| `updater state`, `reorg` | the updater checkpoint does not match the working BLK, or its block has left the node's best chain |
-| `updater`, `BLK size`, `tip hash` | the updater fails, its BLK size differs from its checkpoint's, or its tip hash differs from the node's |
-| `BLK identity` | the working BLK changed beyond its device number since its chunk manifest (see Remounts) |
-| `sync` | the prefix proof or the append fails, or an earlier append was interrupted |
-| `build`, `tip totals` | the dataset names the wrong tip, or the set did not grow by exactly the subsidy |
-| `landscape_verify` | the log lacks `RESULT: PASS` |
-| `r2_verify_body`, `r2_verify_full` | `landscape_r2_verify.py` reports any problem before or after the manifest |
-| `live` | a hostname does not name the dataset after 5 minutes, or its manifest online differs from the local file |
+| `node` | Bitcoin Core's REST port does not answer, or it is not synced |
+| `disk` | fewer than 20 GiB are free under `/home` |
+| `memory` | less than 15 GiB is available even with Mempool's API and Fulcrum stopped |
+| `updater state`, `reorg` | the BLK is shorter than its checkpoint records, or the checkpoint's block left the node's best chain |
+| `updater`, `BLK size`, `tip hash` | the updater fails, the BLK's size differs from its checkpoint's, or the checkpoint's tip hash differs from the node's |
+| `build`, `base` | the build fails (including a shared chunk that differs from the node's BLK), or the published tip snapshot does not match its manifest |
+| `landscape_verify_delta` | its log lacks `RESULT: PASS` |
+| `tip hash`, `tip totals` | the dataset's tip hash differs from Bitcoin Core's, or the coins did not grow by exactly the subsidy |
+| `r2_publish_body`, `r2_publish_manifest`, `r2 check` | an upload fails, a listed file is missing from R2, or the metadata in R2 differs |
+| `live` | a hostname does not name the dataset after 5 minutes, or its manifest online differs |
 
-The browser checks are not gates: `column-counts` hits a WebGPU readback error in three.js on most first runs, and Max playback's steadiness follows the download speed.
+A failed run stays in `state.json` and the next run resumes it at the stage that failed. Each run's stages, results and logs are in `runs/<yyyymmdd-hhmmss>/`, and every release or failure adds one line to `reports.jsonl`. The heartbeat in the Codex chat that set this up reads that file over SSH: it posts one line for a release and the failing gate for a failure.
 
-A failed run stays unfinished in `state.json`, and the next run resumes it from the stage that failed. Before the sync, a run can be dropped by setting `"run": null` in `state.json`; after it, the working BLK has moved, so the run has to finish.
+## On the node
 
-## Remounts
+Everything is under `/home/umbrel/utxo-landscape-auto/`, which umbrelOS updates leave in place. The container is created with `--restart unless-stopped`, so it comes back after a reboot or an umbrelOS update. That is where a systemd timer, outside `/home`, was lost on October 9.
 
-The 4T drive gets a new device number after a restart or reconnect, and `blk_chunk_hashes.py` then refuses the working BLK's chunk manifest. Before each sync the driver compares the manifest's record with the file. When only the device number differs (same inode, size and times), it rehashes the file and continues only if every chunk hash is unchanged.
-
-## Files
-
-Everything is in `/Volumes/4T Data/buv_render/landscape_auto/`:
-
-| File | Purpose |
+| Path | Purpose |
 |---|---|
-| `state.json` | The working BLK and its tip, the updater checkpoint the next run resumes from, the current dataset, the rollback datasets and the unfinished run |
-| `config.json` | Settings: thresholds, the `buv` binary, the node, `retention`, `keepRollbacks`, the pinned datasets |
-| `runs/<yyyymmdd-hhmmss>/` | One run: `run.json` (stages and results), `timings.jsonl`, every command's log, `extract/` and `sync/` |
-| `reports.jsonl` | One line per release or failure; the chat's heartbeat relays new lines |
-| `last-check.json` | Why the last scheduled start did nothing (too few blocks, paused) |
+| `repo/` | A clone of this repository at the commit the image was built from |
+| `data/` | The node's BLK (`changes.blk1`) and updater checkpoint, the BLK's chunk manifest, `.extract.lock` (the BLK's writer lock, which the Mac's sync also takes) and `updater.json` |
+| `datasets/<id>/` | Each release's new files and metadata, about 100 MB, which are the base of the next run; the first base was downloaded from the site |
+| `runs/`, `state.json`, `reports.jsonl`, `last-check.json` | Runs, the unfinished run, reports, why the last scheduled start did nothing |
+| `config.json` | Optional overrides of `DEFAULTS` in the driver (schedule, thresholds, containers to stop) |
 | `paused` | While it exists, scheduled runs do nothing |
-
-The schedule runs a separate checkout, `~/.local/share/utxo-landscape-auto/repo` (detached at `origin/master`), with `buv` built in its `build_auto/`. After a merge that changes the driver or the C++ code, update it:
+| `.config/utxo-r2/credentials` | The R2 key (mode 600) |
 
 ```sh
-cd ~/.local/share/utxo-landscape-auto/repo
+# on the node
+D=/home/umbrel/utxo-landscape-auto
+sudo docker exec utxo-landscape-auto python3 /app/scripts/landscape_node_update.py status
+sudo docker exec -d utxo-landscape-auto python3 /app/scripts/landscape_node_update.py run   # now; output in runs/
+sudo docker exec utxo-landscape-auto python3 /app/scripts/landscape_node_update.py rollback  # the previous dataset again
+touch $D/paused; rm $D/paused
+sudo docker logs --tail 20 utxo-landscape-auto
+```
+
+`rollback` names the first retained id of `landscape/current.json` again; the newer dataset stays servable for open tabs. Deleting `landscape/current.json` returns the site to the dataset in `cloudflare/utxo-landscape-worker/src/release.js`. A deploy does not change the current dataset while the pointer exists.
+
+After a merge that changes the driver or the C++ code, rebuild the image and recreate the container (between scheduled runs):
+
+```sh
+cd /home/umbrel/utxo-landscape-auto/repo
 git fetch -q origin && git checkout -q --detach origin/master && git submodule update --init
-cmake --build build_auto --parallel 12 && ./build_auto/buv -ns '-tc=checkpoint_v3,landscape_state'
+C=$(git rev-parse --short HEAD)
+sudo docker build -f docker/landscape-auto/Dockerfile -t utxo-landscape-auto:$C .
+sudo docker rm -f utxo-landscape-auto
+sudo docker run -d --name utxo-landscape-auto --restart unless-stopped --network host --user 1000:1000 \
+  --group-add $(stat -c %g /var/run/docker.sock) -e HOME=/work \
+  -v /home/umbrel/utxo-landscape-auto:/work -v /var/run/docker.sock:/var/run/docker.sock \
+  utxo-landscape-auto:$C
 ```
 
-On macOS `buv` links only OpenCV's core, imgproc and freetype modules (`CMakeLists.txt`), so Homebrew updates to OpenCV's codec dependencies (OpenEXR, FFmpeg) no longer stop it from loading. If the `buv` gate fails anyway, rebuild with the cmake line in [README.md](README.md) and run the test cases.
+The image build compiles `buv` for Linux and runs its `checkpoint_v3` and `landscape_state` cases. Docker access lets the driver stop and start the two containers; it does not change any Umbrel app's settings.
 
-The agent is `~/Library/LaunchAgents/com.utxo-timelapse.landscape-auto.plist`; its output goes to `~/Library/Logs/utxo-landscape-auto.log`, and `launchctl print gui/$(id -u)/com.utxo-timelapse.landscape-auto` shows it.
+## The local version
 
-## Pause, run, roll back
+The Mac keeps its own copies for films and the local server, and updates them from the node and the site with [`scripts/landscape_local_update.py`](../scripts/landscape_local_update.py):
 
 ```sh
-A="/Volumes/4T Data/buv_render/landscape_auto"
-PY=/Users/t/.local/share/buv-r2/venv/bin/python
-R=~/.local/share/utxo-landscape-auto/repo
-touch "$A/paused"                                   # before a 2D update or any manual BLK work
-rm "$A/paused"
-$PY $R/scripts/landscape_auto_update.py status      # state, the unfinished run, the last reports
-$PY $R/scripts/landscape_auto_update.py run         # now, instead of waiting
-$PY $R/scripts/landscape_auto_update.py rollback    # back to the previous dataset
+/Users/t/.local/share/buv-r2/venv/bin/python scripts/landscape_local_update.py           # both
+/Users/t/.local/share/buv-r2/venv/bin/python scripts/landscape_local_update.py blk       # the working BLK only
+/Users/t/.local/share/buv-r2/venv/bin/python scripts/landscape_local_update.py dataset   # the current dataset only
 ```
 
-A 2D update appends to the same working BLK and resumes the updater from the checkpoint `state.json` names, so pause the schedule first. After the 2D sync, set `blk.tip` and `updater` in `state.json` to its result. The video and history then start from 974,310 while the BLK is ahead, as after the November 3 and 4 updates.
+`blk` appends the node BLK's new records to `/Volumes/4T Data/buv_render/changes.blk1.full964k` with [`sync_blk_append.py`](../scripts/sync_blk_append.py), which first proves that both files share their prefix. A remount gives the 4T drive a new device number, and `blk_chunk_hashes.py` then refuses the working BLK's chunk manifest. When only the device number changed (same inode, size and times), the script rehashes the BLK and continues only if every chunk hash is unchanged.
 
-`rollback` names the previous dataset in `landscape/current.json`; the newer one stays servable for open tabs. Deleting `landscape/current.json` returns the site to the dataset in `cloudflare/utxo-landscape-worker/src/release.js`. A deploy does not change the current dataset while the pointer exists.
+`dataset` makes `landscape_<tip>/` for the dataset the site serves. Files the newest local dataset already has are APFS clones of it, so they take no space, and only the new files are downloaded and checked against their SHA-256. A local update therefore costs about 100 MB of disk, and older local datasets can stay.
 
-## Disk
-
-Each run writes a full local dataset of about 72 GiB and an 11 GB updater checkpoint. With `retention` on in `config.json`, the last stage deletes local `landscape_<tip>/` folders other than the current one, `keepRollbacks` rollbacks and the pinned `landscape_972052` (the guide's captures) and `landscape_971587` (read by the replay and data tests). It also deletes the BLK clones and checkpoints of every extraction folder except the one the next run resumes from. Cloud copies stay: the R2 datasets share their snapshots and chunks, so a release uploads about 100 MB and a retained dataset costs about 1 MB, and `landscape/current.json` keeps the last 12 ids servable. With `retention` off, the `disk` gate stops the runs once less than 110 GiB are free.
+The 2D update takes its new blocks the same way: the working BLK reaches the node's tip with `landscape_local_update.py blk`, and the 2D video and history still start from 974,310.
