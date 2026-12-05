@@ -51,10 +51,10 @@ DEFAULTS = {
     'minBlocks': 100,
     # UTC: Monday and Thursday at 10:00, 05:00 in Toronto (06:00 in summer).
     'schedule': {'weekdays': [0, 3], 'hour': 10, 'minute': 0},
-    # The updater's peak is 9 to 14 GiB, mostly the checkpoint. Below this much available memory,
-    # these containers are stopped for the extraction (their order is the order of stopping) and
-    # started again right after it.
-    'memoryGiB': 15,
+    # The updater holds 9 to 14 GiB on the Mac, mostly the checkpoint, and reached 18.6 GB on the node
+    # (December 5, glibc). Below this much available memory, these containers are stopped for the
+    # extraction (their order is the order of stopping) and started again right after it.
+    'memoryGiB': 17,
     'pauseContainers': ['mempool_api_1', 'fulcrum_fulcrum_1'],
     'stopTimeoutSeconds': 600,
     'minFreeGiB': 20,
@@ -357,8 +357,11 @@ def stage_extract(cfg, run):
             start = time.monotonic()
             peak = 0
             with log.open('ab') as f:
+                # Two malloc arenas instead of eight per core: the 12 fetch threads otherwise leave
+                # gigabytes of freed, unreturned memory beside the checkpoint's map.
                 proc = subprocess.Popen([cfg['buv'], '-ns', '-tc=utxo_to_change', '-cfg=' + str(extract_cfg)], cwd=run.dir,
-                                        stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT)
+                                        stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT,
+                                        env={**os.environ, 'MALLOC_ARENA_MAX': '2'})
                 save(UPDATER, {'running': True, 'pid': proc.pid, 'run': run.record['name']})
                 while proc.poll() is None:
                     with contextlib.suppress(OSError, ValueError):

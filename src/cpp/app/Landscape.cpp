@@ -836,6 +836,29 @@ auto RowTable::row(int64_t amount) const -> uint32_t {
     return lo;
 }
 
+auto RowTable::fromBytes(std::vector<uint8_t> const& bytes) -> RowTable {
+    if (bytes.size() != size_t(kRows) * 8) {
+        fail("rows.bin must hold 2072 float64 values");
+    }
+    auto t = RowTable();
+    for (uint32_t r = 0; r < kRows; ++r) {
+        auto const bits = get64(bytes.data() + size_t(r) * 8);
+        auto d = 0.0;
+        std::memcpy(&d, &bits, 8);
+        if (!(d >= 1.0 && d <= 1e13) || d != std::floor(d)) {
+            fail(fmt::format("rows.bin row {} holds {}, not a whole amount from 1 to 10^13 sat", r, d));
+        }
+        t.mMinAmt[r] = static_cast<int64_t>(d);
+        if (r > 0 && t.mMinAmt[r - 1] < t.mMinAmt[r]) {
+            fail(fmt::format("rows.bin is not non-increasing at row {}", r));
+        }
+    }
+    if (t.mMinAmt[kRows - 1] != 1) {
+        fail("rows.bin: minAmt[2071] must be 1");
+    }
+    return t;
+}
+
 auto RowTable::bytes() const -> std::string {
     auto s = std::string(size_t(kRows) * 8, '\0');
     for (uint32_t r = 0; r < kRows; ++r) {
@@ -2393,12 +2416,16 @@ void buildDelta(BuildOptions const& o) {
         fail(fmt::format("the BLK does not match the base: its block {} ends at byte {}, the base's tip snapshot at {}", base.tip,
                          offs[base.tip + 1], base.snapshots.back().blkEnd));
     }
-    auto const rows = RowTable::fromFilm(FilmRows(o.cfg));
-    if (auto const p = *o.base / "rows.bin"; std::filesystem::exists(p)) {
-        auto const b = readFileBytes(p);
-        auto const r = rows.bytes();
-        if (b.size() != r.size() || std::memcmp(b.data(), r.data(), r.size()) != 0) {
-            fail("the base's rows.bin differs from this build's row table");
+    // The published row table, not this platform's computation of the film's rows (RowTable::fromBytes).
+    auto const rows = RowTable::fromBytes(readFileBytes(*o.base / "rows.bin"));
+    {
+        auto const film = RowTable::fromFilm(FilmRows(o.cfg));
+        auto differ = 0;
+        for (uint32_t r = 0; r < kRows; ++r) {
+            differ += film.minAmt(r) != rows.minAmt(r);
+        }
+        if (differ > 0) {
+            LOG("landscape_build: this platform's film rows differ from the base's rows.bin in {} rows; using rows.bin", differ);
         }
     }
 
@@ -2530,9 +2557,9 @@ auto verifyDelta(DeltaVerifyOptions const& o) -> bool {
     auto checks = Checks();
     try {
         requireFilmAxis(o.cfg);
-        auto const rows = RowTable::fromFilm(FilmRows(o.cfg));
         auto const base = readDatasetFiles(o.base);
         auto const next = readDatasetFiles(o.data);
+        auto const rows = RowTable::fromBytes(readFileBytes(o.base / "rows.bin"));
         if (next.tip <= base.tip) {
             fail("the dataset does not extend the base");
         }
@@ -2660,11 +2687,10 @@ auto verifyDelta(DeltaVerifyOptions const& o) -> bool {
         auto const delta = readFileBytes(o.data / "blocktimes-delta.bin");
         auto const deltaOk = decodeBlockTimesDelta(delta.data(), delta.size(), next.tip + 1) == next.times;
         auto const rowBytes = readFileBytes(o.data / "rows.bin");
-        auto const r = rows.bytes();
-        auto const rowsOk = rowBytes.size() == r.size() && std::memcmp(rowBytes.data(), r.data(), r.size()) == 0;
+        auto const rowsOk = rowBytes == readFileBytes(o.base / "rows.bin");
         checks.add("metadata", deltaOk && rowsOk,
                    fmt::format("blocktimes-delta.bin {}, rows.bin {}", deltaOk ? "equals blocktimes.bin" : "DIFFERS",
-                               rowsOk ? "equals the film's row table" : "DIFFERS"));
+                               rowsOk ? "equals the base's" : "DIFFERS from the base's"));
     } catch (std::exception const& e) {
         checks.add("fatal", false, e.what());
     }

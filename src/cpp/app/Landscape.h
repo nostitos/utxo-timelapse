@@ -145,6 +145,9 @@ class RowTable {
 
 public:
     [[nodiscard]] static auto fromFilm(FilmRows const& film) -> RowTable;
+    // A published rows.bin. The film's floating-point row math can round differently on another
+    // compiler or CPU, so a build that extends a published dataset uses the dataset's own table.
+    [[nodiscard]] static auto fromBytes(std::vector<uint8_t> const& bytes) -> RowTable;
     [[nodiscard]] auto minAmt(uint32_t row) const -> int64_t {
         return mMinAmt[row];
     }
