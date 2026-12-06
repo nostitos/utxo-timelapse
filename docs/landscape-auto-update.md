@@ -55,7 +55,7 @@ touch $D/paused; rm $D/paused
 sudo docker logs --tail 20 utxo-landscape-auto
 ```
 
-`rollback` names the first retained id of `landscape/current.json` again; the newer dataset stays servable for open tabs. Deleting `landscape/current.json` returns the site to the dataset in `cloudflare/utxo-landscape-worker/src/release.js`. A deploy does not change the current dataset while the pointer exists.
+`rollback` names the first retained id of `landscape/current.json` again; the newer dataset stays servable for open tabs. It also abandons an unfinished run (its `run.json` records it as failed at the `rollback` gate), which would otherwise resume at its release stage, find its base served and name its own dataset again. It refuses while a run is in progress. To keep the next run from building past the rolled-back dataset again, also `touch $D/paused`. Deleting `landscape/current.json` returns the site to the dataset in `cloudflare/utxo-landscape-worker/src/release.js`. A deploy does not change the current dataset while the pointer exists.
 
 After a merge that changes the driver or the C++ code, rebuild the image and recreate the container (between scheduled runs):
 

@@ -475,7 +475,8 @@ export async function handle(request, env, ctx) {
     const partial = url.searchParams.get('spends') === '0';
     const data = await loadData(env);
     return cachedLookup(request, ctx, 'tx?txid=' + q.txid + (partial ? '&spends=0' : ''),
-      () => txResponse(env, q, { tip: data.dataset.tip, latest: 'the latest block of this landscape', spends: !partial }), partial ? 'node' : 'tx', env, data.cacheTag);
+      () => txResponse(env, q, { tip: data.dataset.tip, latest: 'the latest block of this landscape', spends: !partial, dataset: data.dataset }),
+      partial ? 'node' : 'tx', env, data.cacheTag);
   }
   if (path === '/api/landscape/txid') {
     if (request.method !== 'GET') return json({ error: 'method not allowed' }, 405);
