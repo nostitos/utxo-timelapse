@@ -10,7 +10,7 @@ which the landscape Worker reads within a minute. No deploy and no full rebuild.
   serve      run at each scheduled time (the container's command)
   run        one update now
   status     the unfinished run and the last reports
-  rollback   name the previous dataset in landscape/current.json again
+  rollback   name the previous dataset in landscape/current.json again, abandoning an unfinished run
   inspect    docker-inspect stand-in for the Mac's sync_blk_append.py: is the updater idle?
 
 Each stage is recorded in its run's run.json. A failed gate stops the run before anything is
@@ -616,16 +616,29 @@ def cmd_status(args):
 
 
 def cmd_rollback(args):
+    """The previous dataset again. An unfinished run is abandoned: resumed, its release stage would see
+    its base served and name its own dataset again. Refused while a run holds run.lock."""
     cfg = settings()
-    s3 = r2()
-    pointer = read_pointer(s3)
-    require(pointer and pointer['retainedDatasetIds'], 'rollback', 'landscape/current.json names no earlier dataset')
-    back = pointer['retainedDatasetIds'][0]
-    manifest = fetch(cfg['liveHosts'][0] + f'/dataset/{back}/manifest.json')
-    dataset = {'id': back, 'tip': json.loads(manifest)['tip']}
-    new = write_pointer(cfg, dataset, pointer['dataset']['id'])
-    live_check(cfg, back, manifest)
-    report({'status': 'rolled back', 'summary': f'3D landscape rolled back by hand to {back} (pointer {new["serial"]}).'})
+    with open(WORK / 'run.lock', 'a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print('a run is in progress (it holds ' + str(WORK / 'run.lock') + '); roll back after it ends')
+            return 1
+        s3 = r2()
+        pointer = read_pointer(s3)
+        require(pointer and pointer['retainedDatasetIds'], 'rollback', 'landscape/current.json names no earlier dataset')
+        back = pointer['retainedDatasetIds'][0]
+        manifest = fetch(cfg['liveHosts'][0] + f'/dataset/{back}/manifest.json')
+        dataset = {'id': back, 'tip': json.loads(manifest)['tip']}
+        new = write_pointer(cfg, dataset, pointer['dataset']['id'])
+        abandoned = (read_json(WORK / 'state.json') if (WORK / 'state.json').exists() else {}).get('run')
+        if abandoned:
+            Run(WORK / 'runs' / abandoned).fail('rollback', f'abandoned when the site was rolled back to {back}')
+            save(WORK / 'state.json', {'run': None})
+        live_check(cfg, back, manifest)
+    note = f'; the unfinished run {abandoned} is abandoned' if abandoned else ''
+    report({'status': 'rolled back', 'summary': f'3D landscape rolled back by hand to {back} (pointer {new["serial"]}){note}.'})
     return 0
 
 
