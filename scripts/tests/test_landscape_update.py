@@ -1,10 +1,13 @@
 import datetime
+import fcntl
+import io
 import json
 import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import blk_chunk_hashes as chunks  # noqa: E402
@@ -76,6 +79,67 @@ class NodeTest(unittest.TestCase):
         self.assertEqual(node.next_time(s, at(2026, 12, 7, 9, 59)), at(2026, 12, 7, 10, 0))  # Monday before the hour
         self.assertEqual(node.next_time(s, at(2026, 12, 7, 10, 0)), at(2026, 12, 10, 10, 0))  # Monday at the hour -> Thursday
         self.assertEqual(node.next_time(s, at(2026, 12, 10, 12, 0)), at(2026, 12, 14, 10, 0))  # Thursday after -> Monday
+
+
+class FakeR2:
+    """The pointer object in R2."""
+
+    class exceptions:
+        class NoSuchKey(Exception):
+            pass
+
+    def __init__(self, pointer):
+        self.objects = {node.POINTER_KEY: json.dumps(pointer).encode()}
+
+    def get_object(self, Bucket, Key):
+        if Key not in self.objects:
+            raise self.exceptions.NoSuchKey()
+        return {'Body': io.BytesIO(self.objects[Key])}
+
+    def put_object(self, Bucket, Key, Body, **kwargs):
+        self.objects[Key] = Body
+
+    def current(self):
+        return json.loads(self.objects[node.POINTER_KEY])['dataset']
+
+
+class RollbackTest(unittest.TestCase):
+    """A run released d978814, then failed its live check; the site is rolled back to d974621 by hand."""
+    BASE, NEW = {'id': 'd974621-20261104', 'tip': 974621}, {'id': 'd978814-20261205', 'tip': 978814}
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.r2 = FakeR2({'format': node.POINTER_FORMAT, 'serial': 1, 'dataset': self.NEW, 'retainedDatasetIds': [self.BASE['id']]})
+        for name, value in [('WORK', Path(self.dir.name)), ('r2', lambda: self.r2), ('published', lambda cfg: self.r2.current()),
+                            ('fetch', lambda url, timeout=60: json.dumps({'tip': self.BASE['tip']}).encode()),
+                            ('live_check', lambda cfg, dataset_id, manifest: None), ('preflight', lambda cfg: 'only 0 new blocks')]:
+            patcher = mock.patch.object(node, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.run_ = node.Run.create()
+        for stage in ('extract', 'build', 'check', 'publish'):
+            self.run_.mark(stage, {**self.NEW, 'base': self.BASE['id']} if stage == 'build' else {})
+        self.run_.fail('live', 'a hostname did not name the dataset')
+        node.save(node.WORK / 'state.json', {'run': self.run_.record['name']})
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def test_rollback_abandons_the_unfinished_run(self):
+        self.assertEqual(node.cmd_rollback(None), 0)
+        self.assertEqual(self.r2.current()['id'], self.BASE['id'])
+        self.assertEqual(node.read_json(node.WORK / 'state.json'), {'run': None})
+        self.assertEqual(node.read_json(self.run_.dir / 'run.json')['failed']['gate'], 'rollback')
+        # The next scheduled run starts afresh instead of resuming the release, which named d978814 again.
+        self.assertEqual(node.run_once(), 0)
+        self.assertEqual(self.r2.current()['id'], self.BASE['id'])
+
+    def test_refused_while_a_run_holds_the_lock(self):
+        with open(node.WORK / 'run.lock', 'a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertEqual(node.cmd_rollback(None), 1)
+        self.assertEqual(self.r2.current()['id'], self.NEW['id'])
+        self.assertEqual(node.read_json(node.WORK / 'state.json'), {'run': self.run_.record['name']})
 
 
 if __name__ == '__main__':

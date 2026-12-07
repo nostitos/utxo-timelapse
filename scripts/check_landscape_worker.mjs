@@ -17,6 +17,7 @@ import { RELEASE } from '../cloudflare/utxo-landscape-worker/src/release.js';
 import { importMapHash } from '../landscape/tools/csp-hash.mjs';
 import { RELEASE as VIDEO_RELEASE } from '../cloudflare/utxo-video-worker/src/release.js';
 import { rowSatoshiRange } from '../cloudflare/utxo-video-worker/src/mapping.js';
+import { encodeBlock } from '../landscape/web/replay/blk2.js';
 
 const ID = RELEASE.dataset.id;
 const P = 'landscape/' + ID + '/';
@@ -842,6 +843,41 @@ await check('pointer in the Worker: index, dataset files, cell and lookup tip fo
     assert.ok([...cacheStore.keys()].some((k) => k.includes('col=' + col) && k.endsWith('__release=' + RELEASE.version + '~' + NEXT)), 'cached under the dataset');
     assert.equal((await req('/api/landscape/cell?block=1&col=' + Math.ceil((NEXT_TIP + 1) / 64) + '&row=' + empty, {}, w)).status, 400, 'past the pointer tip');
   } finally {
+    objects.delete(POINTER_KEY);
+  }
+});
+
+await check('pointer in the Worker: a transaction past release.js\'s tip is dated from the pointer dataset\'s change log', async () => {
+  // Block H, after release.js's tip, spends 5000 sat created in block 1000 and 900 sat created in 1700.
+  const H = RELEASE.dataset.tip + 10;
+  const blob = encodeBlock(H, [[-5000, 1000], [-900, 1700], [3000, H]]);
+  const NP = 'landscape/' + NEXT + '/';
+  objects.set(NP + 'chunks.json', enc.encode(JSON.stringify({ chunks: [
+    { file: 'chunks/00001.bin', firstBlock: 0, lastBlock: H - 1, sha256: sha(chunk) },
+    { file: 'chunks/00002.bin', firstBlock: H, lastBlock: NEXT_TIP, sha256: sha(blob) }] })));
+  objects.set('landscape/blobs/' + sha(blob), blob);
+  objects.set(POINTER_KEY, enc.encode(JSON.stringify(pointer(8))));
+  const T = (c) => c.repeat(64);
+  const upstream = {
+    ['/tx/' + T('f')]: { status: { confirmed: true, block_height: H }, vout: [{ value: 3000 }],
+      vin: [{ txid: T('1'), vout: 0, prevout: { value: 5000 } }, { txid: T('2'), vout: 1, prevout: { value: 900 } }] },
+    ['/tx/' + T('f') + '/outspends']: [{ spent: false }],
+  };
+  const calls = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (u) => {
+    const path = String(u).replace('https://mempool.space/api', '');
+    calls.push(path);
+    return path in upstream ? Response.json(upstream[path]) : new Response('not found', { status: 404 });
+  };
+  try {
+    const w = await workerWith(RELEASE.owners, RELEASE.retainedOwnersIds); // a fresh isolate reads the pointer
+    const res = await req('/api/landscape/tx?txid=' + T('f'), { headers: { 'CF-Connecting-IP': '203.0.113.30' } }, w);
+    assert.equal(res.status, 200);
+    assert.deepEqual((await res.json()).inputs.map((i) => i.height), [1000, 1700], 'the change log dates both inputs');
+    assert.deepEqual(calls.sort(), ['/tx/' + T('f'), '/tx/' + T('f') + '/outspends'], 'no input is looked up one by one');
+  } finally {
+    globalThis.fetch = realFetch;
     objects.delete(POINTER_KEY);
   }
 });

@@ -226,19 +226,22 @@ function filmHeight(status, tip) {
 
 // The landscape dataset in the same bucket keeps the film's change log as block-aligned chunks
 // (landscape/SPEC.md). A block's record lists every output spent in it with the block that created it.
-let chunkList = null;
-function changeChunks(env) {
-  chunkList ??= env.VIDEO_BUCKET.get("landscape/" + LANDSCAPE.dataset.id + "/chunks.json")
-    .then((object) => {
-      if (!object) throw new Error("change chunk list unavailable");
-      return object.json();
-    })
-    .then((list) => list.chunks)
-    .catch((error) => {
-      chunkList = null;
-      throw error;
-    });
-  return chunkList;
+// Each dataset id's chunk list is read once per isolate.
+const chunkLists = new Map();
+function changeChunks(env, id) {
+  if (!chunkLists.has(id)) {
+    chunkLists.set(id, env.VIDEO_BUCKET.get("landscape/" + id + "/chunks.json")
+      .then((object) => {
+        if (!object) throw new Error("change chunk list unavailable");
+        return object.json();
+      })
+      .then((list) => list.chunks)
+      .catch((error) => {
+        chunkLists.delete(id);
+        throw error;
+      }));
+  }
+  return chunkLists.get(id);
 }
 
 // The chunks read last, indexed: sha256 -> {bytes, offsets}. Follow a coin walks neighbouring
@@ -246,10 +249,12 @@ function changeChunks(env) {
 const chunkMemo = new Map();
 const CHUNK_MEMO = 8;
 
-// amount -> the creation block of each output of that amount spent in block 'height'.
-export async function spendsIn(env, height) {
-  if (height > LANDSCAPE.dataset.tip) return new Map();
-  const chunks = await changeChunks(env);
+// amount -> the creation block of each output of that amount spent in block 'height', from the
+// change log of dataset {id, tip}: the one the landscape serves (landscape/current.json can name a
+// newer one than release.js), release.js's by default.
+export async function spendsIn(env, height, dataset = LANDSCAPE.dataset) {
+  if (height > dataset.tip) return new Map();
+  const chunks = await changeChunks(env, dataset.id);
   let lo = 0;
   let hi = chunks.length - 1;
   while (lo < hi) {
@@ -298,8 +303,8 @@ async function nodeHeight(env, id) {
   return Number.isInteger(proof?.block_height) ? proof.block_height : null;
 }
 
-async function dateInputs(env, height, inputs, tip, publicOnly) {
-  const spends = await spendsIn(env, height);
+async function dateInputs(env, height, inputs, tip, publicOnly, dataset) {
+  const spends = await spendsIn(env, height, dataset);
   const mine = new Map(); // amount -> this transaction's inputs of that amount
   for (const input of inputs) if (input.satoshi > 0) mine.set(input.satoshi, [...(mine.get(input.satoshi) ?? []), input]);
   const ask = new Map();
@@ -339,8 +344,9 @@ async function dateInputs(env, height, inputs, tip, publicOnly) {
 // transaction that spent it, up to tip (the film's latest block unless given; latest names it).
 // publicOnly asks mempool.space alone (after a node's height failed its check). spends: false
 // leaves the spenders out (the one answer only mempool.space has, and the slowest): the outputs
-// then carry no 'spent' and the answer says partial.
-export async function txResponse(env, { txid }, { tip = CONFIG.numBlocks - 1, latest = "the film's latest block", publicOnly = false, spends: withSpends = true } = {}) {
+// then carry no 'spent' and the answer says partial. dataset: the landscape dataset whose change
+// log dates the inputs (spendsIn).
+export async function txResponse(env, { txid }, { tip = CONFIG.numBlocks - 1, latest = "the film's latest block", publicOnly = false, spends: withSpends = true, dataset = LANDSCAPE.dataset } = {}) {
   try {
     // Everything that can run at once does: the spenders (mempool.space, the slowest answer) are
     // asked first and awaited last, and the node's height check runs beside the dating of the inputs.
@@ -380,8 +386,8 @@ export async function txResponse(env, { txid }, { tip = CONFIG.numBlocks - 1, la
       height: Number.isInteger(vin.prevout?.height) && vin.prevout.height <= (height ?? -1) ? vin.prevout.height : null }));
     const inputsOk = !inputs.some((input) => !Number.isSafeInteger(input.satoshi) || input.satoshi < 0 || !TXID.test(input.txid) || !Number.isInteger(input.vout));
     const dated = lap("date", height !== null && !coinbase && inputsOk && inputs.some((input) => input.satoshi > 0 && input.height === null)
-      ? dateInputs(env, height, inputs, tip, publicOnly) : Promise.resolve());
-    if (!(await heightHolds)) return txResponse(env, { txid }, { tip, latest, publicOnly: true, spends: withSpends });
+      ? dateInputs(env, height, inputs, tip, publicOnly, dataset) : Promise.resolve());
+    if (!(await heightHolds)) return txResponse(env, { txid }, { tip, latest, publicOnly: true, spends: withSpends, dataset });
     if (height === null) {
       return json({ error: tx.status?.confirmed
         ? "This transaction is in block " + Number(tx.status.block_height).toLocaleString("en-US") + ", after " + latest
