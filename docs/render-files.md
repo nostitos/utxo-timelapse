@@ -34,7 +34,7 @@ All large working files are in `/Volumes/4T Data/buv_render/`:
 |---|---|---:|
 | `utxo_4k_epoch105k_60fps_transition_crf21_window972600_to_974310.mp4` | Window master: blocks 972,600–974,310 and the ending. Source for the next append, with `masterStartFrame` 972,600; `master_window_current.json` points at it | 230 MB |
 | `utxo_4k_epoch105k_60fps_transition_crf21_to_972848.mp4` | Last full master (blocks 0–972,848) and the window's base: its blocks before 972,600 plus the window make a full export. The native explorer plays it | 84.93 GB |
-| `changes.blk1.full964k` | Working render input, blocks 0–974,621 (video and history end at 974,310) | 18.61 GB |
+| `changes.blk1.full964k` | Working render input, blocks 0–978,814 (video and history end at 974,310); new blocks are appended from the node's BLK with `scripts/landscape_local_update.py` | 18.76 GB |
 | `utxo_history.bin` | Pixel-explorer history, extendable with `utxo_history_update` | 59.48 GB |
 | `renderer_before_972900.bin` | Validated renderer ledger before block 972,900; skips genesis replay on the next compatible append | 982 MB |
 | `renderer_checkpoint_current.json` | Pointer to the validated checkpoint, source/config and raw-frame proof | Small |
@@ -44,9 +44,8 @@ All large working files are in `/Volumes/4T Data/buv_render/`:
 | `history_delta_objects/` | Read-through cache of small published spend patches; new staged objects can share hard links | About 46 MB initially |
 | `history_publication_current.json` | Pointer to the validated current-data publication catalog | Small |
 | `compat1440-append974310-20261102/` | 1440p append run; its ledger and `update_20261102/compat-staged/segments.json` (with object URIs) are the previous ledger for the next 1440p append. The init segment is still `compat1440-20260918/ledger/5156c6f2….mp4` | 100 MB |
-| `update_20261104/extract/checkpoint_v3.utxo` | v3 updater checkpoint at block 974,621, matching `changes.blk1.full964k`; the next extraction resumes from it (the node's pair is older) | 11.27 GB |
-| `landscape_974621/` | Current 3D dataset, published as `d974621-20261104` | 77.08 GB |
-| `landscape_974481/`, `landscape_972052/` and `landscape_971587/` | The rollback edition `d974481-20261103`, the guide's capture dataset `d972052-20261018` and `d971587-20261015`, which the replay and data tests read. The cloud editions share their snapshots and chunks under `landscape/blobs/`, so serving one needs no local copy; `landscape_974310/` and `landscape_972848/` were removed on November 4 | 77.07, 76.55 and 76.45 GB |
+| `landscape_978814/` | Local copy of the published `d978814-20261205`, made by `landscape_local_update.py`; the next local update clones its unchanged files | 77 GB |
+| `landscape_972052/` and `landscape_971587/` | The guide's capture dataset `d972052-20261018` and `d971587-20261015`; the replay, data and shell tests read them. The cloud editions share their snapshots and chunks under `landscape/blobs/`, so serving one needs no local copy: `landscape_974310/` and `landscape_972848/` were removed on November 4, `landscape_974481/` and `landscape_974621/` on December 7 | 76.55 and 76.45 GB |
 | `compat1440-20260918/ledger/` | Retained published compatibility objects and original init. Duplicate `encode/` output and media in both publication staging directories were removed; small metadata remains | 19.84 GB |
 
 Render settings: `configs/buv_render_full_weighted.json`.
@@ -61,8 +60,8 @@ The previous full HLS staging directory was removed during cleanup. The current 
 
 | File | Purpose | Size |
 |---|---|---:|
-| `/home/umbrel/buv_data/changes.blk1.v3` | Full incremental changes stream, currently through block 970,658 (the Mac is ahead at 974,621) | 18.46 GB |
-| `/home/umbrel/buv_data/checkpoint_v3.utxo` | Matching state for processing new blocks, at 970,658 | 10.95 GB |
+| `/home/umbrel/utxo-landscape-auto/data/changes.blk1` and `checkpoint_v3.utxo` | The automatic 3D update's BLK and updater checkpoint, which it advances twice a week ([landscape-auto-update.md](landscape-auto-update.md)); the Mac's working BLK follows from it | 18.8 and 11.5 GB |
+| `/home/umbrel/buv_data/changes.blk1.v3` and `checkpoint_v3.utxo` | The November pair at 970,658, from which the automatic update's pair was copied; kept as its fallback, since the Mac no longer holds an updater checkpoint | 18.46 and 10.95 GB |
 
 Use the v3 implementation: retained container `buv_blk_v3`, image `buv:checkpoint-v3`, and `/home/umbrel/buv_v3_patch/buv_node_checkpoint_v3.json`. The checkpoint's marker, height, recorded BLK length, final record hash and EOF were checked against the node during cleanup. The two files must remain matched.
 
@@ -70,8 +69,8 @@ Use the v3 implementation: retained container `buv_blk_v3`, image `buv:checkpoin
 
 ## Next update
 
-1. Run the v3 updater, keeping its BLK/checkpoint pair consistent. Do not refresh data merely as part of rendering a chosen existing range. While the node has 20 GB of memory, run it on the Mac as on October 15, 18 and 23 and November 2: clone `changes.blk1.full964k` and `update_20261102/extract/checkpoint_v3.utxo` (`cp -c`) into a new extraction directory, and point the node's v3 config at them and at the node's REST port through an SSH tunnel (`update_20261102/extract/` has the config, wrapper and tunnel). Until Homebrew's OpenCV and `buv` are rebuilt together, `buv` needs `DYLD_FALLBACK_LIBRARY_PATH=/opt/homebrew/Cellar/abseil/20260107.0/lib`; the November 2 wrapper and drivers set it. Do not `brew upgrade` x265 or FFmpeg without checking that the new tail's HEVC parameter sets still equal the published stream's. Start the tunnel and the updater detached (`update_20261102/daemon.py`); a tunnel started from a short-lived shell exits with it. Create an empty `.extract.lock` in the extraction directory: `sync_blk_append.py` opens it read-only and otherwise fails with "remote operation failed". A clone is a new file, so rebuild the extraction BLK's chunk manifest with a full scan before the sync (11 s on November 2). After a reboot the drive's device number changes: rescan the local BLK's manifest the same way, and run `revalidate_catalog` (`update_20261102/run_update.py`) before history staging; it re-hashes the content-addressed position files. The node can take over again once it has about 19 GiB free; it then resumes from its own pair at 970,658, and step 2's prefix proof checks that its output equals the Mac's.
-2. Verify the updater's stream has the exact local BLK prefix, transfer only the suffix, check its hash and contiguous block heights, then append it to the existing local input (`sync_blk_append.py`; `update_20261102/run_update.py` shows the settings for a Mac source). No permanent second local dataset is required.
+1. Bring the working BLK to the node's tip with `scripts/landscape_local_update.py blk`: it proves that the node's BLK and the working BLK share their prefix, then appends only the suffix (`sync_blk_append.py`). The node's automatic 3D update keeps its own BLK and updater checkpoint current twice a week ([landscape-auto-update.md](landscape-auto-update.md)); for a newer tip, run it on the node first (`landscape_node_update.py run`). The Mac no longer extracts and holds no updater checkpoint. Until Homebrew's OpenCV is rebuilt, use a `buv` built from `origin/master`, which links only the OpenCV modules it uses.
+2. Keep the video and history old end at 974,310 (or the last 2D release), while the BLK is ahead of it.
 3. Extend compatible explorer history with `utxo_history_update`; validate source/history continuity first. Keep the published current video's mapping unchanged until its replacement is ready.
    Use the [journal-based publisher](history-delta-publication.md): prepare a fresh `historyDeltaFile` before the history update, and start from the catalog in `history_publication_current.json`. Do not update history un-journaled and then invoke the old full-scan publisher.
 4. Load the validated compatible renderer checkpoint, replay only the short warm-up, and encode the new tail plus a small closed-GOP overlap. Save a rolling checkpoint for the next append. Remove the old ending and publish only replacement/added HLS segments and history patches. Verify playback, counts and metadata before promotion. Do not assemble the full master: use the window master from `master_window_current.json` as `master` with its `masterStartFrame`, and `finalize` in `update_20261102/run_update.py` rewrites it from the same start with the new tail. A full MP4 export, for the native explorer or downloads, is the base's blocks before the window start followed by the window, packet-copied with the concat demuxer.
@@ -87,7 +86,7 @@ September 10 scripts remain historical, run-specific recipes; do not reuse their
 ranges/release constants for a new append. The fragment publisher still requires
 a one-time trusted catalog of the currently published media before production use.
 
-**The node has no update schedule.** The daily `utxo-timelapse-blk-update.timer`
+**The node's schedule.** Since December 5 the container `utxo-landscape-auto` runs the automatic 3D update on Mondays and Thursdays ([landscape-auto-update.md](landscape-auto-update.md)); it survives umbrelOS updates because Docker and `/home` do. Before it, the daily `utxo-timelapse-blk-update.timer`
 ran from September 13 until October 4, when the updater was killed for lack of
 memory while writing its checkpoint; the timer then refused to restart the failed
 container each night. The October 9 umbrelOS update replaced the system partition
@@ -100,11 +99,11 @@ running), so the October 15, 18 and 23 and November 2 updates ran the updater on
 [October 15 report](history/site-update-2026-10-15.md)). Anything installed outside `/home` on the
 node disappears at the next umbrelOS update.
 
-The core working files are the window master and its base (the October 23 master), local BLK/history, the Mac's updater checkpoint at 974,621 and the node BLK/checkpoint at 970,658, excluding Bitcoin Core data, software and cloud-hosted copies. The October 18 master, the October 18 and 23 updater checkpoints, `renderer_before_970620.bin` and `renderer_before_971460.bin` remain until they are removed as superseded. They are not inputs for the next append. `renderer_checkpoint_current.json` now points to the validated rolling checkpoint before 972,900. The Mac input is a working dataset and an updater checkpoint is the updater's state; there is no extra backup pair. Historical run configs, scripts, receipts and small publication metadata remain, but their old payload paths are historical records and must not be reused as current inputs.
+The core working files are the window master and its base (the October 23 master), local BLK/history, the node's two updater pairs (see Umbrel), excluding Bitcoin Core data, software and cloud-hosted copies. The October 18 master, the updater checkpoints of October 18 and 23 and November 2 and 3, the superseded BLK copies in those extraction directories, `renderer_before_970620.bin` and `renderer_before_971460.bin` were removed on November 22. On December 7 the Mac's updater checkpoints (`update_20261104/extract/` and an abandoned December 4 run in `landscape_auto/`), the local 3D editions 974,481 and 974,621 and a verified sync transfer were removed, freeing 93.5 GiB; extraction now happens on the node. `renderer_checkpoint_current.json` now points to the validated rolling checkpoint before 972,900. The Mac input is a working dataset and an updater checkpoint is the updater's state; there is no extra backup pair. Historical run configs, scripts, receipts and small publication metadata remain, but their old payload paths are historical records and must not be reused as current inputs.
 
 After a future update verifies, retain the new current master and current updater/renderer
 state, then remove superseded copies under the same lean policy. Retain current and supported
-rollback 3D datasets until their cloud editions retire. Keep useful append ledgers and exact
+rollback 3D datasets in R2 until their cloud editions retire; locally keep only the current 3D dataset (the local update clones it) and the two the tests and guide read. Keep useful append ledgers and exact
 publication catalogues. Remove disposable encoding, decoding, browser and frame-extraction
 caches after checking the finished outputs. Do not create archival copies of retired payloads.
 
