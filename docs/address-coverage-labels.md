@@ -27,6 +27,11 @@ not query those providers for further addresses or expand any cluster.
 | `service_disclosure_via_aggregator` | Exact address an aggregator (DefiLlama) lists for an exchange, citing the operator's own wallet page | `publicly_reported` |
 | `third_party_exact_tag_via_graphsense` | Exact published third-party address tag; provider inference may be involved | `third_party_reported` |
 | `third_party_exact_tag` | Exact address tag from another provider or an openly licensed dataset, outside GraphSense | `third_party_reported` |
+| `onchain_hot_wallet_succession` | An on-chain inference a person accepted, supplied as a supplement by `landscape_owners_infer.py accept`; no list names the address | `inferred_onchain` |
+
+Inferred rows enter the extended catalog only (`labels_inferred.csv`, `labels_extended*.csv`), never the
+direct tier, and only where no published row names the address for another entity: a list always stands
+against an inference. This tool still infers nothing itself.
 
 Confidence values describe provenance, not numerical probabilities. A disclosure
 at a particular date or block is not proof of continuous control throughout the

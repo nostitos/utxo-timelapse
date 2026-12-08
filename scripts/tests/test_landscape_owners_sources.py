@@ -456,6 +456,52 @@ class FetchTests(unittest.TestCase):
             counts = sources.run_source(registry, Path(tmp))
         self.assertEqual((calls, counts["missing"], counts["unique_addresses"]), (["https://m/new"], 2, 1))
 
+    def test_bitget_samples_pages_reads_the_bitcoin_run_and_resumes(self):
+        def wallet(chain, coin, link):
+            return dict(chainName=chain, coinName=coin, amount=2.0, height="975571", snapshotTime="1794499200000",
+                        walletUrl=link)
+        rows = {ident: wallet("Tron", "USDT", f"https://tronscan.org/#/address/T{ident}") for ident in range(1, 96)}
+        for ident, address in zip(range(55, 61), (A, B, C, D, E)):
+            rows[ident] = wallet("BITCOIN", "BTC", f"https://blockchair.com/bitcoin/address/{address}")
+        rows[61] = wallet("BITCOIN", "BTC", "null" + G)
+        rows[62] = wallet("Binance Smart Chain", "BTC", "https://bscscan.com/token/0xabc?a=0xdef")
+        calls = []
+
+        def post(url, path, headers=None, redirects=True, data=None):
+            name, body = url.rsplit("/", 1)[-1], json.loads(data)
+            calls.append(name)
+            if name == "queryTotalReserveAmount":
+                reply = [dict(auditId="Au1", snapshotTime="1"), dict(auditId="Au2", snapshotTime="2")]
+            elif name == "queryPlatformReserveDetail":
+                reply = dict(platformAssetDetailListList=[dict(coinName="BTC", platformTotalAssetList=[
+                    dict(chainName="BITCOIN", coinName="BTC", platformTotalAmount=12.0)])])
+            else:
+                high = (body["maxId"] or 96) - 1
+                idents = range(high, max(high - 10, 0), -1)
+                reply = dict(auditId=body["auditId"], startId=str(idents[0]), endId=str(idents[-1]),
+                             walletAssetDetails=[rows[ident] for ident in idents])
+            path.write_text(json.dumps(dict(code="200", data=reply)))
+            return 200, {}
+
+        registry = source(id="bitget", entity="Bitget", parse="bitget_wallets", options=dict(step=30))
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(sources, "log"), \
+                mock.patch.object(sources, "http_get", post):
+            counts = sources.run_source(registry, Path(tmp))
+            first = calls.count("queryReserveWalletDetailList")
+            archive = Path(tmp) / "bitget" / "Au2.jsonl"
+            archive.write_bytes(archive.read_bytes() + b'{"maxId": 7, "rows"')  # a run killed mid-write
+            calls.clear()
+            again = sources.run_source(registry, Path(tmp))
+            rows_read, manifest = labels.load_supplement(Path(tmp) / "bitget" / "bitget_supplement.json")
+        # The top page, four samples (ids 10, 30, 60, 90), then from the sample holding BITCOIN rows one page
+        # down and two up, each walk ending at a page that holds none.
+        self.assertEqual((first, calls.count("queryReserveWalletDetailList")), (8, 0))
+        self.assertEqual(sorted({row["address"] for row in rows_read}), sorted((A, B, C, D, E, G)))
+        self.assertEqual((counts["unique_addresses"], again["unique_addresses"], counts["btc_rows_on_other_networks"]), (6, 6, 1))
+        found = manifest["enumeration"][0]
+        self.assertEqual((found["audit"], found["snapshot"], found["bitcoin_btc_read"], found["bitcoin_btc_stated"]),
+                         ("Au2", "2026-11-12", 12.0, 12.0))
+
     def test_first_and_last_listing_per_address(self):
         rows = [dict(address=A, entity="X", evidence_type="service_disclosure", observed_date=f"2024-0{n}-01",
                      source=f"https://e/{n}", historical_note="n.") for n in (3, 1, 2)]
@@ -490,7 +536,8 @@ class CoverageTests(unittest.TestCase):
             catalog.mkdir()
             research.mkdir()
             resolved = [row(A, "OKX", "service_disclosure", "2026-01-05"), row(A, "OKX", "third_party_exact_tag", "2021-01-01"),
-                        row(C, "Kraken", "third_party_exact_tag", "2020-02-02")]
+                        row(C, "Kraken", "third_party_exact_tag", "2020-02-02"),
+                        row(E, "Kraken", "onchain_hot_wallet_succession", "2026-11-17")]
             conflicts = [row(D, "OKX", "service_disclosure", "2026-03-05"), row(D, "Binance", "service_disclosure", "2026-03-01")]
             labels.write_csv(catalog / "labels_extended.csv", resolved + conflicts)
             labels.write_csv(catalog / "labels_extended_resolved.csv", resolved)
@@ -512,12 +559,14 @@ class CoverageTests(unittest.TestCase):
         self.assertEqual((okx["by_evidence_type"], okx["snapshot_months"], okx["snapshot_gaps"], okx["script_types"]),
                          ({"service_disclosure": 1, "third_party_exact_tag": 1}, ["2026-01", "2026-03"], ["2026-02"], {"P2PKH": 1}))
         kraken = next(item for item in result["entities"] if item["entity"] == "Kraken")
-        self.assertEqual((kraken["reported_only_addresses"], kraken["operator_first_observed"]), (1, None))
+        self.assertEqual((kraken["addresses"], kraken["reported_only_addresses"], kraken["inferred_only_addresses"],
+                          kraken["operator_first_observed"]), (2, 1, 1, None))
         self.assertEqual([(item["address"], len(item["evidence"])) for item in result["conflicts"]], [(D, 2)])
         self.assertEqual([item["custodian"] for item in result["custodian_exclusions"]], ["Ceffu"])
         self.assertEqual([item["name"] for item in result["candidates_without_addresses"]], ["Upbit"])
         self.assertEqual(counts, dict(entities=3, conflicts=1, candidates_without_addresses=1))
-        self.assertIn("| OKX | 1 | 1 | 0 |", markdown)
+        self.assertIn("| OKX | 1 | 1 | 0 | 0 |", markdown)
+        self.assertIn("| Kraken | 2 | 0 | 1 | 1 |", markdown)
 
 
 if __name__ == "__main__":

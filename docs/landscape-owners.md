@@ -6,8 +6,9 @@ hills (Flatten the rest, on by default) or left at its own height, or hides it w
 flash. It follows each output from the
 block that created it to the block that spent it, so the highlight stays exact while you
 step or play through history. The data is built offline by `scripts/landscape_owners.py`
-from exact listed addresses. Nothing is clustered or inferred: an address the evidence does
-not name is never followed, and change outputs go dark the moment they leave a listed address.
+from exact addresses: the ones a list names, and a few wallets accepted from the chain inference
+(the inferred tier below). The extraction clusters nothing: an address the catalog does not name is
+never followed, and change outputs go dark the moment they leave a catalog address.
 
 ## Sources and evidence tiers
 
@@ -30,14 +31,24 @@ from the label catalog that `scripts/address_coverage_labels.py` builds (see
 | `service_disclosure_via_aggregator` | operator | DefiLlama's list for an exchange whose cited wallet page is the operator's own, when the operator publishes a list |
 | `third_party_exact_tag` | reported | An exact tag from another provider: DefiLlama citing another page or none, and the BitcoinTemporalGraph dataset |
 | `third_party_exact_tag_via_graphsense` | reported | WalletExplorer, Chain.info and BitInfoCharts tags in the pinned GraphSense snapshot |
+| `onchain_hot_wallet_succession` | inferred | A wallet that an exchange's known deposit addresses consolidate into: proposed by `landscape_owners_infer.py`, accepted by a person, with its witness transaction archived ([landscape-owner-inference.md](landscape-owner-inference.md)). No list names it |
+
+An entity lights inferred addresses only when its spec entry accepts the type; Binance and Kraken do.
+The catalog takes an inferred address only where no list names it for someone else, and the app counts
+it apart: "1 inferred from its transactions".
 
 The sources are listed in [`scripts/landscape_owners_sources.json`](../scripts/landscape_owners_sources.json),
 one entry per source: id, canonical entity, how its files are found (`fetch`) and read (`parse`), URL
 or pattern, cadence, evidence type, stated licence, the hosts that count as the operator's own,
 status and a note. Exchanges with no usable list stay in it with the reason, as `no_public_list`,
-`reported_only`, `blocked_login`, `blocked_antibot` or `deferred` (Bitget: public, but 10 rows per
-request). `fetch-sources` ([`landscape_owners_sources.py`](../scripts/landscape_owners_sources.py)) runs
-the active ones. Each archives every file it reads under `research/<id>/` with its URL, fetch time,
+`reported_only`, `blocked_login`, `blocked_antibot` or `deferred`. `fetch-sources`
+([`landscape_owners_sources.py`](../scripts/landscape_owners_sources.py)) runs
+the active ones, and a deferred source that has an adapter only when it is named: Bitget's API serves 10
+wallet rows per request with no coin filter and lists Bitcoin rows in runs of about 500 among the other
+coins, so `--source bitget` samples a page every 250 ids of the newest snapshot, reads on from each page
+that holds Bitcoin rows until one holds none, and keeps every reply in `research/bitget/<audit>.jsonl`. That is hours at one request a second; a rerun asks only for the pages
+it lacks, and the supplement records the BTC it read beside the total Bitget states.
+Each source archives every file it reads under `research/<id>/` with its URL, fetch time,
 SHA-256 and licence, keeps Bitcoin mainnet rows only, and writes `<id>_labels.csv`,
 `<id>_rejected.csv` and `<id>_supplement.json`, the manifest the label script loads. A file without a
 recognisable address table fails its source; `fetch_report.json` records every outcome and the other
@@ -74,8 +85,10 @@ seed lists (DefiLlama, CoinGecko, CoinMarketCap, GraphSense exchange actors, Gla
 exchanges and the current catalog) into `research/candidates.json`.
 
 Binance's main hot wallet, `bc1qm34lsc65zpw79lxes69zkqmk6ee3ewf0j77s3h`, went quiet around block
-973,750 (late October 2026). Its successor is in no published list yet, so the newest hot-wallet
-activity stays dark until a monthly list names it.
+973,750 (late October 2026). No published list names its successor yet. The inference proposed
+`bc1qhp7n…`, which 18,913 of Binance's deposit addresses consolidate into from block 974,354, and it
+was accepted on 16 November 2026 as an inferred address, as was a Kraken wallet (`bc1qx9n8…`) that
+322,393 Kraken-attributed addresses pay.
 
 ## Requirements
 
@@ -209,7 +222,11 @@ steps. A landscape release keeps the published owner data, which can end at an e
    downloaded, files the previous run read are read again, and only new months, new captures and
    changed live lists are fetched. Two sources need their new files added to the registry by hand:
    CoinEx's listing API refuses connections from Canada, and Phemex names its script bundle per deployment.
-2. Rebuild the catalog into `labels-$DATE` and write its coverage report.
+2. Carry the accepted inferences forward: against a current inference run,
+   `landscape_owners_infer.py accept --carry <previous>/research/inferred/inferred_supplement.json --out
+   labels-$DATE/research/inferred` keeps the ones the run still claims and lists the ones it dropped
+   ([landscape-owner-inference.md](landscape-owner-inference.md)). Then rebuild the catalog into
+   `labels-$DATE` and write its coverage report.
 3. Run `preflight`, then `extract` with the same `--work`. It fetches only history pages newer than each
    address's cached height, from six blocks before it to allow for reorganisations, and only new
    transactions. A newly listed address gets its whole history, and every transaction in it is

@@ -967,7 +967,7 @@ name them in one line. Then the Hide the rest checkbox (`owners.only`), the Flat
 (`owners.flat`, off while the rest is hidden), the Dim the rest slider (`owners.dim`, off while the
 rest is hidden), the Column width slider (`geo.columnWidth`, 1–4× in steps of 0.25), and where the addresses
 come from (owners.json evidence: the owner's own published lists and their months, addresses
-attributed by others and their sources). The legend gains an Owners row (Other exchanges once; the rest hidden, or flat or dimmed at the Dim value), the
+attributed by others and their sources, and addresses inferred from its transactions, `onchain_*` types). The legend gains an Owners row (Other exchanges once; the rest hidden, or flat or dimmed at the Dim value), the
 hover card and the inspector a line per lit owner (`cell().owners`, a group member under its own name
 in the group's grey), and the hash `own=id[,id]` (lit owners, the group as `other-exchanges`, which
 like any member's id lights the whole group; also in shared links and exported views).

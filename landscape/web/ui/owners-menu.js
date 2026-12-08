@@ -38,7 +38,7 @@ const SOURCE_NAMES = { 'raw.githubusercontent.com': 'DefiLlama', 'ndownloader.fi
 
 /**
  * Where an entity's addresses come from (owners.json entities[].evidence), as one line: the total,
- * then a clause per evidence type. An address can carry several types, so the clauses can add up
+ * then a clause per evidence type (onchain_* types are wallets accepted from the chain inference). An address can carry several types, so the clauses can add up
  * to more than the total.
  */
 export function evidenceText(entity) {
@@ -46,6 +46,7 @@ export function evidenceText(entity) {
     const n = fmtInt(e.addresses || 0);
     const when = span(e.firstObserved, e.lastObserved);
     const hosts = (e.sources || []).map((h) => escapeHtml(SOURCE_NAMES[h] || h)).join(', ');
+    if (String(e.type).startsWith('onchain_')) return n + ' inferred from its transactions';
     if (e.type === 'service_disclosure') return n + ' from its own published lists' + (when ? ', ' + when : '');
     if (e.type === 'service_disclosure_via_aggregator') return n + ' from its own wallet page, via ' + (hosts || 'an aggregator') + (when ? ', ' + when : '');
     if (e.type === 'theft_trace') return n + ' traced on chain from the theft transactions' + (hosts ? ' (' + hosts + ')' : '');
@@ -63,14 +64,17 @@ export function groupText(entities, members) {
   let total = 0;
   let own = 0;
   let others = 0;
+  let inferred = 0;
   for (const i of members) {
     total += entities[i].addresses || 0;
     for (const e of entities[i].evidence || []) {
       if (String(e.type).startsWith('service_disclosure')) own += e.addresses || 0;
+      else if (String(e.type).startsWith('onchain_')) inferred += e.addresses || 0;
       else others += e.addresses || 0;
     }
   }
-  const kinds = [own ? fmtInt(own) + ' they published or announced' : '', others ? fmtInt(others) + ' that others attribute to them' : ''].filter(Boolean);
+  const kinds = [own ? fmtInt(own) + ' they published or announced' : '', others ? fmtInt(others) + ' that others attribute to them' : '',
+    inferred ? fmtInt(inferred) + ' inferred from their transactions' : ''].filter(Boolean);
   const names = members.map((i) => entities[i].name).sort((a, b) => a.localeCompare(b, 'en'));
   return escapeHtml(OTHER_OWNERS.name) + ', ' + fmtInt(members.length) + ' smaller exchanges lit together, ' + fmtInt(total) +
     (total === 1 ? ' address' : ' addresses') + (kinds.length ? ': ' + kinds.join('; ') : '') + ' (' + names.map(escapeHtml).join(', ') + ')';
@@ -117,7 +121,7 @@ export function createOwnersMenu({ container, store, onToggle }) {
       const inGroup = new Set(group);
       rows += set.kind === 'types'
         ? '<h3>Types <span>Coinjoin coins by protocol at the current block: new entrants (outside coins on their way into a coinjoin), mixed outputs, which remix, and change. Types and owners are lit one kind at a time.</span></h3>'
-        : '<h3>Owners <span>Outputs paying addresses an exchange published or others attribute to it, lit in its colour at the current block. Only their spends flash.</span></h3>';
+        : '<h3>Owners <span>Outputs paying addresses an exchange published, others attribute to it or its transactions point to, lit in its colour at the current block. Only their spends flash.</span></h3>';
       entities.forEach((e, i) => {
         if (inGroup.has(i)) return;
         const on = lit && visible.has(e.id);
@@ -133,7 +137,7 @@ export function createOwnersMenu({ container, store, onToggle }) {
           const lines = inGroup.has(i) ? [] : evidenceText(e);
           return lines.length ? '<li>' + lines.join('; ') + '.</li>' : '';
         }).join('') + (group.length ? '<li>' + groupText(entities, group) + '.</li>' : '') +
-          '<li>Only the exact outputs paying those addresses, from the block that created each to the block that spent it. Addresses others attribute to an exchange are reported, not confirmed by it, and most exchanges\u2019 deposit addresses and other wallets are missing, so this is a lower bound. Owner data runs through block ' + fmtInt(set.manifest.tip) + '.</li>';
+          '<li>Only the exact outputs paying those addresses, from the block that created each to the block that spent it. Addresses others attribute to an exchange are reported, not confirmed by it. An inferred address is a wallet that the exchange\u2019s known deposit addresses consolidate into; no list names it. Most exchanges\u2019 deposit addresses and other wallets are missing, so this is a lower bound. Owner data runs through block ' + fmtInt(set.manifest.tip) + '.</li>';
     }
     const dim = Number(store.get('owners.dim'));
     const pct = Math.round((Number.isFinite(dim) ? dim : 0.2) * 100);

@@ -492,7 +492,7 @@ class SpecTests(unittest.TestCase):
         self.assertEqual([(e["id"], e["name"], e["color"]) for e in entities[:2]],
                          [("binance", "Binance", "#F0B90B"), ("okx", "OKX", "#22D3EE")])
         types = {"service_disclosure", "service_disclosure_via_graphsense", "service_disclosure_via_aggregator",
-                 "third_party_exact_tag", "third_party_exact_tag_via_graphsense"}
+                 "third_party_exact_tag", "third_party_exact_tag_via_graphsense", "onchain_hot_wallet_succession"}
         for entity in entities:
             self.assertTrue(set(entity["evidenceTypes"]) <= types, entity["id"])
         self.assertEqual(len({e["catalogEntity"] for e in entities}), len(entities))

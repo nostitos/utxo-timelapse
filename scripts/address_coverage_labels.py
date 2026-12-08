@@ -331,7 +331,7 @@ def build_catalog(repo: Path, revision: str, output: Path, supplements: list[Pat
     files = git(repo, "ls-tree", "-r", "--name-only", revision, "packs/").decode().splitlines()
     license_bytes = git(repo, "show", f"{revision}:LICENSE")
     (output / "sources" / "GRAPHSENSE_LICENSE.txt").write_bytes(license_bytes)
-    rows, rejected, decisions, reported = [], [], [], []
+    rows, rejected, decisions, reported, inferred = [], [], [], [], []
     actors = {}
     actors_sha256 = None
     if include_reported:
@@ -367,16 +367,23 @@ def build_catalog(repo: Path, revision: str, output: Path, supplements: list[Pat
     supplement_manifests = []
     for path in supplements:
         supplemental_rows, manifest = load_supplement(path)
-        # Third-party rows join the reported tier, so the direct tier stays operator evidence.
-        rows.extend(row for row in supplemental_rows if row["confidence"] != "third_party_reported")
+        # Third-party rows join the reported tier and accepted on-chain inferences the extended catalog
+        # only, so the direct tier stays operator evidence.
+        rows.extend(row for row in supplemental_rows if row["confidence"] not in ("third_party_reported", "inferred_onchain"))
         reported.extend(row for row in supplemental_rows if row["confidence"] == "third_party_reported")
+        inferred.extend(row for row in supplemental_rows if row["confidence"] == "inferred_onchain")
         supplement_manifests.append(manifest)
     all_rows, resolved, conflicts = resolve_rows(rows)
     for name, table in (("labels.csv", all_rows), ("labels_resolved.csv", resolved), ("labels_conflicts.csv", conflicts)):
         write_csv(output / name, table)
     reported_rows, _, _ = resolve_rows(reported)
-    extended_rows, extended_resolved, extended_conflicts = resolve_rows(all_rows + reported_rows)
-    for name, table in (("labels_reported.csv", reported_rows),
+    published = defaultdict(set)
+    for row in all_rows + reported_rows:
+        published[row["address"]].add(row["entity"])
+    # An inference never competes with a list: where a list names the address for someone else, the list stands.
+    inferred_rows = [row for row in resolve_rows(inferred)[0] if published[row["address"]] <= {row["entity"]}]
+    extended_rows, extended_resolved, extended_conflicts = resolve_rows(all_rows + reported_rows + inferred_rows)
+    for name, table in (("labels_reported.csv", reported_rows), ("labels_inferred.csv", inferred_rows),
                         ("labels_extended.csv", extended_rows),
                         ("labels_extended_resolved.csv", extended_resolved),
                         ("labels_extended_conflicts.csv", extended_conflicts)):
@@ -394,6 +401,8 @@ def build_catalog(repo: Path, revision: str, output: Path, supplements: list[Pat
         extended_resolved_addresses=len({r["address"] for r in extended_resolved}),
         extended_conflicting_addresses=len({r["address"] for r in extended_conflicts}),
         extended_entities=len({r["entity"] for r in extended_resolved}))
+    counts["inferred_tier"] = dict(unique_addresses=len({r["address"] for r in inferred_rows}),
+        overruled_by_a_list=len({r["address"] for r in inferred} - {r["address"] for r in inferred_rows}))
     manifest = dict(schema_version=1, generated_at=dt.datetime.now(dt.timezone.utc).isoformat(),
                     network="bitcoin-mainnet", counts=counts,
                     policy=dict(ownership_clustering=False, direct_tier_inferred_labels=False,
@@ -410,8 +419,8 @@ def build_catalog(repo: Path, revision: str, output: Path, supplements: list[Pat
                     supplements=supplement_manifests,
                     outputs={name: sha256(output / name) for name in (
                         "labels.csv", "labels_resolved.csv", "labels_conflicts.csv", "labels_rejected.csv",
-                        "labels_reported.csv", "labels_extended.csv", "labels_extended_resolved.csv",
-                        "labels_extended_conflicts.csv")})
+                        "labels_reported.csv", "labels_inferred.csv", "labels_extended.csv",
+                        "labels_extended_resolved.csv", "labels_extended_conflicts.csv")})
     (output / "sources_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     return counts
 
