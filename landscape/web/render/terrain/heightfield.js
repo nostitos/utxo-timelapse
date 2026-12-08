@@ -19,9 +19,9 @@ import {
   Mesh, MeshStandardNodeMaterial, DynamicDrawUsage,
 } from 'three/webgpu';
 import {
-  Fn, float, int, vec2, vec3, vec4, floor, ceil, min, max, clamp, select, normalize, length, varying, varyingProperty,
+  Fn, float, int, vec2, vec3, vec4, floor, ceil, min, max, abs, dot, clamp, select, mix, step, smoothstep, normalize, length, fwidth, varying, varyingProperty,
   positionGeometry, positionLocal, positionPrevious, instancedBufferAttribute, transformNormalToView,
-  normalView, normalWorldGeometry, positionWorld,
+  normalView, normalWorldGeometry, positionWorld, cameraPosition, specularColor, specularColorBlended, specularF90,
 } from 'three/tsl';
 import { PATCH_CELLS } from './lod.js';
 
@@ -36,6 +36,24 @@ export const WHALE_MIN_PX = 1.5;
 export const WHALE_MAX_GROW = 3;
 /** Owner layer: emissive lift of a cell held by a shown entity, so it glows in lit looks too. */
 export const OWNER_LIFT = 0.6;
+/**
+ * Owner layer: share of a lit cell's or column's own glow (emissive strength and the lift) left
+ * at its foot and at the two edges of its side seen from the camera. That glow is the same light
+ * everywhere, so a crowd of lit columns or spikes merged into one flat area; fading it gives
+ * each a bright top, a dark foot and a round side.
+ */
+export const OWNER_FOOT = 0.15;
+export const OWNER_EDGE = 0.2;
+/** rise: 0 at the foot, 1 at the top; facing: 0 at a side's edge, 1 where it faces the camera; side: 0 on a top, 1 on a side. */
+export const ownerShade = (rise, facing, side) => mix(float(OWNER_FOOT), float(1), rise).mul(mix(float(1), mix(float(OWNER_EDGE), float(1), facing), side));
+/**
+ * Owner layer: least on-screen width (px) of a lit cell. A narrower one also colours its
+ * neighbours out to this width, at most one cell each way, so a sparse owner's cells stay
+ * visible at every detail level instead of thinning to dots under a pixel as the camera nears.
+ * A smooth surface is lit down the whole slope of a lit cell, half a cell each way, whatever
+ * its size: its peak alone is a needle when seen from above.
+ */
+export const OWNER_MIN_PX = 4;
 
 /**
  * World z where the whale band ends at a level: the far edge of the cell that holds the last
@@ -56,6 +74,16 @@ export class TerrainNodeMaterial extends MeshStandardNodeMaterial {
     const p = super.setupPosition(builder);
     if (builder.needsPreviousData()) positionPrevious.assign(positionLocal);
     return p;
+  }
+  /**
+   * Owner layer: factor (float node) on the surface's reflection of the sun, which does not
+   * depend on its colour, so a dimmed cell would keep a sun-coloured sheen at 0 brightness.
+   */
+  specularDimNode = null;
+  setupSpecular() {
+    super.setupSpecular();
+    const k = this.specularDimNode;
+    if (k) for (const s of [specularColor, specularColorBlended, specularF90]) s.assign(s.mul(k));
   }
 }
 
@@ -207,9 +235,18 @@ export function buildTerrainMaterial({ atlas, shading, instances, mode, view = n
     const colsT = iD.z;
     const rowsT = iD.w;
     const isSkirt = positionGeometry.y.greaterThan(0.5).and(U.skirt.greaterThan(0.5));
+    // Flatten or Hide the rest: a level 0 cell that stands as a column (the fragment mask's test)
+    // is flat here. The smooth surface would otherwise climb its flat neighbours' halves to it,
+    // a ramp to half the column's height all round its foot.
+    const column = (ix, iy) => {
+      const dx = tc0.add(float(ix)).add(0.5).mul(cw).sub(U.columnFocus.x);
+      const dz = tr0.add(float(iy)).add(0.5).mul(ch).sub(U.columnFocus.y);
+      return U.ownersFlat.mul(step(iD.y, 0.5)).mul(step(dx.mul(dx).add(dz.mul(dz)), U.columnFocus.z.mul(U.columnFocus.z)));
+    };
     const H = (ix, iy, any = false) => {
       const raw = any ? fetchAny(slot, ix, iy) : fetchOwn(slot, ix, iy);
-      return shading.heightOf(raw.x, tr0.add(float(iy)).mul(rowScale)).toVar();
+      const h = shading.heightOf(raw.x, tr0.add(float(iy)).mul(rowScale));
+      return (mode.columns && atlas.ownersOn ? h.mul(float(1).sub(column(ix, iy))) : h).toVar();
     };
     let height;
     let px;
@@ -355,7 +392,10 @@ export function buildTerrainMaterial({ atlas, shading, instances, mode, view = n
   let cell; // the containing cell, exact: what the column test reads
   let cy;
   let ox; // the cell the owner layer colours: exact when stepped, the nearest cell when smooth
+  let op; // the fragment's position in cell units (cell ox spans ox..ox + 1)
   let heat;
+  let peak; // height of the top this fragment belongs to (the owner layer's foot fade)
+  const heightAtRow = (c, y) => shading.heightOf(c.x, tr0F.add(float(y)).mul(rowScaleF));
   if (mode.stepped) {
     // Exact: one palette colour per cell (walls take the taller neighbour's cell).
     const c = vCell.sub(normalWorldGeometry.xz.mul(0.01));
@@ -365,6 +405,8 @@ export function buildTerrainMaterial({ atlas, shading, instances, mode, view = n
     cell = raw;
     heat = shading.heatEmissive(raw.y, raw.z, positionWorld.x);
     ox = cx;
+    op = c;
+    peak = heightAtRow(raw, cy);
   } else {
     // Smooth surfaces: bilinear colour value between cell centres, so slopes around isolated
     // cells keep their palette colour instead of the ground colour. Heat blends the final
@@ -386,11 +428,18 @@ export function buildTerrainMaterial({ atlas, shading, instances, mode, view = n
     const lerp2 = (a, b, c, d) => a.mul(float(1).sub(tx)).add(b.mul(tx)).mul(float(1).sub(ty))
       .add(c.mul(float(1).sub(tx)).add(d.mul(tx)).mul(ty));
     raw = lerp2(c00, c10, c01, c11).toVar();
-    cell = select(ty.lessThan(0.5), select(tx.lessThan(0.5), c00, c10), select(tx.lessThan(0.5), c01, c11));
+    // Not a select: the column mask reads this first, and a value first computed inside one
+    // branch of a select (fx0) reads as 0 on the other branch from then on, so half of every
+    // cell took its colour, heat and owner from the tile's first column.
+    const sx = step(0.5, tx);
+    cell = mix(mix(c00, c10, sx), mix(c01, c11, sx), step(0.5, ty));
     const hi = (cc) => shading.heatIntensity(cc.y, cc.z, positionWorld.x);
     heat = shading.heatEmissiveOf(lerp2(hi(c00), hi(c10), hi(c01), hi(c11)));
     cy = select(ty.lessThan(0.5), y0, y1).toVar();
     ox = select(tx.lessThan(0.5), x0, x1).toVar();
+    op = vCell;
+    // The surface runs between these four cell centres, so the tallest is the top of its slope.
+    peak = max(max(heightAtRow(c00, y0), heightAtRow(c10, y0)), max(heightAtRow(c01, y1), heightAtRow(c11, y1)));
   }
   const l0row = tr0F.add(float(cy)).mul(rowScaleF);
   let col = shading.cellColor(raw.w, l0row).toVar();
@@ -400,18 +449,60 @@ export function buildTerrainMaterial({ atlas, shading, instances, mode, view = n
   const gridI = shading.gridLines(wp.x, wp.z);
   let rim = shading.rimTerm(normalView).mul(occupied);
   let lift = null;
+  let ownShade = null;
+  let grid = U.gridColor.mul(gridI);
+  // Column mode: columns and cards stand on L0 cell centres inside the focus circle (columns
+  // alone inside columnInner), on resident L0 tiles.
+  let columnsHere = null;
+  let insideOf = null;
+  if (mode.columns) {
+    const L0 = atlas.grid.levels[0];
+    const l0c = clamp(floor(wp.x.div(0.064)), 0, L0.columns - 1);
+    const l0r = clamp(floor(wp.z.div(0.1)), 0, L0.rows - 1);
+    const tid = int(l0r).div(I256).mul(int(L0.tilesX)).add(int(l0c).div(I256)).add(int(L0.firstTile));
+    const resident = atlas.page(tid).greaterThanEqual(0);
+    insideOf = (cf) => {
+      const dx = l0c.add(0.5).mul(0.064).sub(cf.x);
+      const dz = l0r.add(0.5).mul(0.1).sub(cf.y);
+      return dx.mul(dx).add(dz.mul(dz)).lessThan(cf.z.mul(cf.z)).and(resident);
+    };
+    columnsHere = insideOf(U.columnFocus);
+  }
   if (atlas.ownersOn) {
     // Owner layer: cells holding outputs of a shown entity take its colour and glow; the
-    // rest dim. Heat (spend flashes) and the grid stay as they are.
-    const own = atlas.ownerAt(slotF, ox.add(I1), cy.add(I1));
-    const owned = own.code.greaterThan(0.5);
-    const oc = shading.ownerColor(own.code);
+    // rest dim. Heat (spend flashes) stays as it is. The grid dims with the raised cells it
+    // crosses, or it would trace their tips in white; on the ground and on lit cells it stays.
+    // A fragment within reach (cells) of a lit neighbour takes its colour (OWNER_MIN_PX).
+    const own = atlas.ownerAt(slotF, ox.add(I1), cy.add(I1)).code.toVar();
+    const reach = clamp(fwidth(op).mul(OWNER_MIN_PX).sub(1).mul(0.5), mode.stepped ? 0 : 0.5, 1).toVar();
+    const fx = op.x.sub(float(ox)).toVar();
+    const fy = op.y.sub(float(cy)).toVar();
+    const side = (f, r, d) => (d < 0 ? f.lessThan(r) : f.greaterThan(float(1).sub(r)));
+    let spread = float(0);
+    for (const [dx, dy] of [[-1, 0], [1, 0], [0, -1], [0, 1], [-1, -1], [1, -1], [-1, 1], [1, 1]]) {
+      const n = atlas.ownerAt(slotF, clamp(ox.add(int(1 + dx)), int(0), int(257)), clamp(cy.add(int(1 + dy)), int(0), int(257))).code;
+      const hit = dx && dy ? side(fx, reach.x, dx).and(side(fy, reach.y, dy)) : dx ? side(fx, reach.x, dx) : side(fy, reach.y, dy);
+      spread = max(spread, select(hit, n, float(0)));
+    }
+    // Where columns stand a lit cell is a column, at least as wide (columns.js): no lit ground round it.
+    if (columnsHere) spread = spread.mul(select(columnsHere, float(0), float(1)));
+    // own first and no select around the neighbours: the cell, the reach (fwidth) and the
+    // positions are then computed before any branch, not inside the first one that needs them.
+    const code = own.add(spread.mul(float(1).sub(step(0.5, own)))).toVar();
+    const owned = code.greaterThan(0.5);
+    const oc = shading.ownerColor(code);
     col = select(owned, oc, col.mul(U.ownersDim)).toVar();
     rim = rim.mul(select(owned, float(1), U.ownersDim));
-    lift = select(owned, oc.mul(OWNER_LIFT), vec3(0, 0, 0));
+    // The same fade as a column's (columns.js), by how steep the surface is instead of side or cap.
+    const nW = mode.stepped ? normalWorldGeometry : normalize(vNormal);
+    const steep = min(length(nW.xz), 1);
+    const facing = min(abs(dot(nW.xz, normalize(cameraPosition.xz.sub(wp.xz)))).div(max(steep, 1e-4)), 1);
+    ownShade = select(owned, ownerShade(clamp(wp.y.div(max(peak, 1e-4)), 0, 1), facing, steep), float(1)).toVar();
+    lift = select(owned, oc.mul(OWNER_LIFT), vec3(0, 0, 0)).mul(ownShade);
+    material.specularDimNode = select(owned, float(1), U.ownersDim);
+    grid = grid.mul(select(owned, float(1), mix(float(1), U.ownersDim, smoothstep(0, 0.02, wp.y))));
   }
-  let emissive = col.mul(U.emissive).add(col.mul(glow)).add(heat).add(rim)
-    .add(U.gridColor.mul(gridI));
+  let emissive = (ownShade ? col.mul(U.emissive).mul(ownShade) : col.mul(U.emissive)).add(col.mul(glow)).add(heat).add(rim).add(grid);
   if (lift) emissive = emissive.add(lift);
   material.colorNode = vec4(col.mul(U.albedo), 1);
   material.emissiveNode = emissive;
@@ -424,22 +515,11 @@ export function buildTerrainMaterial({ atlas, shading, instances, mode, view = n
     keep = mode.band === 'in' ? wp.z.lessThanEqual(bandEnd.add(BAND_EPS)) : wp.z.greaterThan(bandEnd);
   }
   if (mode.columns) {
-    // Column mode: hide the heightfield where the columns stand (L0 cell centres inside the
-    // focus circle, on resident L0 tiles). The same test selects the columns. In the shadow
-    // maps it hides only under the columns proper: the cards cast no shadows, so the surface
-    // under them casts for them.
-    const L0 = atlas.grid.levels[0];
-    const l0c = clamp(floor(wp.x.div(0.064)), 0, L0.columns - 1);
-    const l0r = clamp(floor(wp.z.div(0.1)), 0, L0.rows - 1);
-    const tid = int(l0r).div(I256).mul(int(L0.tilesX)).add(int(l0c).div(I256)).add(int(L0.firstTile));
-    const resident = atlas.page(tid).greaterThanEqual(0);
-    const outsideOf = (cf) => {
-      const dx = l0c.add(0.5).mul(0.064).sub(cf.x);
-      const dz = l0r.add(0.5).mul(0.1).sub(cf.y);
-      return dx.mul(dx).add(dz.mul(dz)).lessThan(cf.z.mul(cf.z)).and(resident).not();
-    };
-    let outside = outsideOf(U.columnFocus);
-    let outsideShadow = outsideOf(U.columnInner);
+    // Hide the heightfield where the columns and cards stand. The same test selects them. In the
+    // shadow maps it hides only under the columns proper: the cards cast no shadows, so the
+    // surface under them casts for them.
+    let outside = columnsHere.not();
+    let outsideShadow = insideOf(U.columnInner).not();
     // Columns stand only where the height value is above 0, so a cell Flatten the rest leaves with
     // colour but no height keeps its terrain. Gated on the owner layer: other views keep their material.
     if (atlas.ownersOn) {

@@ -87,3 +87,10 @@ diagnostics/
 !landscape/web/guide/assets/**/*.mp4
 # The guide's film is served from R2 (/guide/film/); a local copy is only for the local server
 landscape/web/guide/film/
+# Films are made on the founder's machine and never committed: sources, research, review notes and
+# links to the media volume. The folder keeps its own history in a local Git repository inside it.
+landscape/film/
+# The capture tool that films them, and its test: local only as well
+landscape/tools/capture/
+landscape/tests/capture-tx.test.mjs
+__pycache__/

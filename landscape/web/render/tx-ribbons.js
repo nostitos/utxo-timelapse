@@ -10,7 +10,12 @@
 // A curve may carry a stretch of the transaction's path (inputs 0 to 0.45, the bridge to 0.55,
 // outputs to 1): pulse(front) brightens the curves where the path passes front, so value flows
 // from the coins spent to the coins made. A hollow curve keeps only the edges of its core.
-import { Group, Mesh, BufferGeometry, Float32BufferAttribute, Uint32BufferAttribute, MeshBasicNodeMaterial, DoubleSide } from 'three/webgpu';
+//
+// A curve with near (a hop, ui/tx-layout.js) is drawn among the columns and seen from close by: it
+// is at least near world units wide per CSS pixel of its width, so it thickens as the camera comes
+// in instead of thinning to a hairline between columns a hundred pixels wide, and a second pair of
+// meshes draws it faintly where columns stand in front of it.
+import { Group, Mesh, BufferGeometry, Float32BufferAttribute, Uint32BufferAttribute, MeshBasicNodeMaterial, DoubleSide, GreaterDepth } from 'three/webgpu';
 import { attribute, positionGeometry, cameraPosition, modelWorldMatrix, uniform, vec3, vec4, normalize, cross, length, select, exp, abs } from 'three/tsl';
 import { noGBufferWrites } from './gbuffer.js';
 
@@ -20,6 +25,7 @@ const DASHES = 12;      // dashed curves: this many dashes
 const PICK_SAMPLES = 9; // points per hoverable curve kept for picking
 const FADE = 0.5;       // fading curves: the share of their length, from the open end, that fades in
 const FADE_FLOOR = 0.2; // and their opacity at the open end, so the line still reaches its label
+const XRAY = 0.45;      // opacity of a hop where columns hide it
 
 const ease = (s) => s * s * (3 - 2 * s);
 
@@ -48,15 +54,16 @@ export function createTxRibbons() {
   group.name = 'TxRibbons';
   group.visible = false;
 
-  function material(casing) {
+  function material(casing, xray = false) {
     const m = new MeshBasicNodeMaterial();
-    m.name = casing ? 'TxRibbonCasing' : 'TxRibbon';
+    m.name = (casing ? 'TxRibbonCasing' : 'TxRibbon') + (xray ? 'Hidden' : '');
     m.transparent = true;
     m.depthWrite = false;
     m.side = DoubleSide;
     m.fog = false;
     const dir = attribute('aDir', 'vec4');   // tangent, side (-1 or 1)
     const info = attribute('aInfo', 'vec4'); // width (CSS px), curve id, path (-1: none), hollow (0 or 1)
+    const near = attribute('aNear', 'float'); // least width in world units per CSS px of width; above 0 for a hop
     const color = attribute(casing ? 'aCase' : 'aCol', 'vec4');
     // Curves without an id (bridge, stub) are never the highlighted one, even when hi is -1.
     const lit = info.y.equal(hi).and(hi.greaterThanEqual(0));
@@ -64,7 +71,7 @@ export function createTxRibbons() {
     const px = select(lit, info.x.mul(1.4).add(1.5), info.x).add(casing ? CASING_PX : 0);
     const toCam = cameraPosition.sub(modelWorldMatrix.mul(vec4(positionGeometry, 1)).xyz);
     const side = normalize(cross(dir.xyz, toCam).add(vec3(0, 1e-7, 0)));
-    m.positionNode = positionGeometry.add(side.mul(dir.w.mul(px).mul(0.5).mul(length(toCam)).mul(pxToWorld)));
+    m.positionNode = positionGeometry.add(side.mul(dir.w.mul(px).mul(0.5).mul(length(toCam).mul(pxToWorld).max(near))));
     const glow = select(info.z.greaterThanEqual(0), exp(info.z.sub(front).div(PULSE_WIDTH).pow(2).negate()), 0);
     const base = select(lit, color.w.max(casing ? 0.8 : 0.95), select(dim, color.w.mul(0.3), color.w));
     if (casing) {
@@ -76,31 +83,44 @@ export function createTxRibbons() {
       m.colorNode = color.xyz.add(vec3(glow.mul(1.6)));
       m.opacityNode = select(hollow, base.mul(0.1), base.add(glow.mul(0.6)).min(1));
     }
+    if (xray) {
+      // Only the fragments behind what is already drawn, and only of hops.
+      m.depthFunc = GreaterDepth;
+      m.opacityNode = m.opacityNode.mul(select(near.greaterThan(0), XRAY, 0));
+    }
     return noGBufferWrites(m);
   }
-  const meshes = [true, false].map((casing, i) => {
-    const mesh = new Mesh(new BufferGeometry(), material(casing));
+  const materials = [material(true, true), material(false, true), material(true), material(false)];
+  // One geometry drawn casing then core, after its hidden parts when it has hops (xray); order: the
+  // trail's meshes lie under the open transaction's.
+  const pair = (geometry, order, xray) => materials.slice(xray ? 0 : 2).map((m, i, list) => {
+    const mesh = new Mesh(geometry, m);
     mesh.frustumCulled = false;
-    mesh.renderOrder = 12 + i;
+    mesh.renderOrder = order + [-0.5, -0.25, 0, 1][i + 4 - list.length];
     group.add(mesh);
     return mesh;
   });
+  const meshes = pair(new BufferGeometry(), 12, true);
+  const batches = new Map(); // key -> the mesh pair of one batch of the trail
   let picks = new Float32Array(0);
 
   /**
    * curves: [{p: 12 control-point numbers, px (or [start, middle, end]), color: [r, g, b, a], to:
    * [r, g, b] the core eases to across blend: [t0, t1] (or null), casing: [r, g, b, a], id (>= 0:
    * hoverable, highlight(id) lights it), dash, path: [from, to] of the pulse path or null, hollow,
-   * fade: faint at the start, full by FADE}]. Colours are linear.
+   * fade: faint at the start, full by FADE}]. Colours are linear. detail scales the segments of
+   * a curve (the trail's old batches use half). Returns {geometry, pick}.
    */
-  function set(curves) {
-    const pos = [], dirs = [], cols = [], cases = [], infos = [], index = [], pick = [];
+  function build(curves, detail = 1) {
+    const pos = [], dirs = [], cols = [], cases = [], infos = [], nears = [], index = [], pick = [];
+    let near = false;
     const pt = new Float64Array(6);
     for (const c of curves) {
       const p = c.p;
+      if (c.near > 0) near = true;
       let len = 0;
       for (let i = 0; i < 9; i += 3) len += Math.hypot(p[i + 3] - p[i], p[i + 4] - p[i + 1], p[i + 5] - p[i + 2]);
-      const n = c.dash ? DASHES * 2 : Math.max(16, Math.min(48, Math.ceil(len)));
+      const n = c.dash ? DASHES * 2 : Math.ceil(Math.max(16, Math.min(48, Math.ceil(len))) * detail);
       const path = (t) => (c.path ? c.path[0] + (c.path[1] - c.path[0]) * t : -1);
       const strip = (t0, t1, steps) => {
         const first = pos.length / 3;
@@ -116,6 +136,7 @@ export function createTxRibbons() {
             cols.push(...[0, 1, 2].map((i) => c.color[i] + (c.to ? (c.to[i] - c.color[i]) * e : 0)), c.color[3] * f);
             cases.push(c.casing[0], c.casing[1], c.casing[2], c.casing[3] * f);
             infos.push(widthAt(c.px, t), c.id ?? -1, path(t), c.hollow ? 1 : 0);
+            nears.push(c.near || 0);
           }
           if (s < steps) {
             const k = first + s * 2;
@@ -138,12 +159,43 @@ export function createTxRibbons() {
     g.setAttribute('aCol', new Float32BufferAttribute(cols, 4));
     g.setAttribute('aCase', new Float32BufferAttribute(cases, 4));
     g.setAttribute('aInfo', new Float32BufferAttribute(infos, 4));
+    g.setAttribute('aNear', new Float32BufferAttribute(nears, 1));
     g.setIndex(new Uint32BufferAttribute(index, 1));
+    return { geometry: g, pick, near };
+  }
+
+  const count = (g) => (g.attributes.position ? g.attributes.position.count : 0);
+  const show = () => { group.visible = count(meshes[0].geometry) > 0 || batches.size > 0; };
+
+  /** The open transaction's curves (and anything else rebuilt whenever it changes). */
+  function set(curves) {
+    const { geometry, pick, near } = build(curves);
     const old = meshes[0].geometry;
-    for (const m of meshes) m.geometry = g;
+    for (const m of meshes) m.geometry = geometry;
+    meshes[0].visible = meshes[1].visible = near;
     old.dispose();
     picks = new Float32Array(pick);
-    group.visible = index.length > 0;
+    show();
+  }
+
+  /**
+   * The trail: [{key, curves: () => [...], detail}]. A batch is built once, when its key is new,
+   * and dropped when its key is gone, so thousands of earlier transactions cost nothing per hop.
+   */
+  function trail(list) {
+    const keep = new Set(list.map((b) => b.key));
+    for (const [key, old] of batches) {
+      if (keep.has(key)) continue;
+      group.remove(...old);
+      old[0].geometry.dispose();
+      batches.delete(key);
+    }
+    for (const b of list) {
+      if (batches.has(b.key)) continue;
+      const { geometry, near } = build(b.curves(), b.detail);
+      batches.set(b.key, pair(geometry, 10, near));
+    }
+    show();
   }
 
   return {
@@ -168,16 +220,25 @@ export function createTxRibbons() {
     get picks() {
       return picks;
     },
+    trail,
     get vertices() {
-      return meshes[0].geometry.attributes.position ? meshes[0].geometry.attributes.position.count : 0;
+      return count(meshes[0].geometry);
+    },
+    /** Vertices and batches of the trail. */
+    get trailStats() {
+      let vertices = 0;
+      for (const [mesh] of batches.values()) vertices += count(mesh.geometry);
+      return { vertices, batches: batches.size };
     },
     clear() {
       set([]);
+      trail([]);
     },
     dispose() {
       group.removeFromParent();
       meshes[0].geometry.dispose();
-      for (const m of meshes) m.material.dispose();
+      trail([]);
+      for (const m of materials) m.dispose();
     },
   };
 }

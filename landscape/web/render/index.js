@@ -355,6 +355,7 @@ export async function createLandscapeView({
     },
 
     heightAt(x, z) { return terrain.heightAt ? terrain.heightAt(x, z) : 0; },
+    heightWith(x, z, extra) { return terrain.heightWith ? terrain.heightWith(x, z, extra) : 0; },
 
     focusDistance() { return terrain.focusDistance ? terrain.focusDistance(camera) : null; },
 

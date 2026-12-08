@@ -167,8 +167,11 @@ function touchHeat(slot, li, add, hb, decay, hl) {
   hv[hi + 1] = hb;
 }
 
-// The standard 7-level grid with the seven levels unrolled (about 1.4x faster than the
-// generic loop on recent blocks). Must match makeGenericApplier exactly.
+let ADDS = new Float64Array(1024); // scratch: heat (BTC) of the spends of one run of changes
+
+// The standard 7-level grid with the seven levels unrolled, and consecutive changes of one cell
+// (a run) applied together, which about halves the cells a block touches. Must match
+// makeGenericApplier exactly.
 function makeUnrolledApplier(grid, minAmt) {
   const L = grid.levels;
   const F0 = L[0].firstTile, F1 = L[1].firstTile, F2 = L[2].firstTile, F3 = L[3].firstTile;
@@ -181,22 +184,36 @@ function makeUnrolledApplier(grid, minAmt) {
     const n = dec.count;
     const S = dec.sats;
     const HH = dec.heights;
-    const heatOn = heat !== null;
+    const own = heat !== null && heat.owners ? heat.owners : null;
+    // A block without lit owner spends leaves no heat: skip the lookup for each of its spends.
+    const heatOn = heat !== null && !(own !== null && own.size === 0);
     const hb = heatOn ? heat.block : 0;
     const decay = heatOn ? heat.decay : null;
     const hl = heatOn ? heat.halfLife : 1;
-    const own = heatOn && heat.owners ? heat.owners : null;
     const tot = totals !== null;
+    if (ADDS.length < n) ADDS = new Float64Array(n);
+    const adds = ADDS;
+    // The lit owner spends' amounts, largest first like the block's spends (then a 0 that ends the
+    // walk): a spend of any other amount is ruled out without a map lookup.
+    let ownAmts = null;
+    let oi = 0;
+    if (heatOn && own !== null) {
+      ownAmts = new Float64Array(own.size + 1);
+      for (const a of own.keys()) ownAmts[oi++] = a;
+      ownAmts.subarray(0, oi).sort().reverse();
+      oi = 0;
+    }
     let rSp = 0;
     let rCr = last;
     let applied = 0;
     for (let i = 0; i < n; i++) {
       const s = S[i];
       if (s === 0) continue;
+      const spend = s < 0;
       let a;
       let r;
       let dc;
-      if (s < 0) {
+      if (spend) {
         a = -s;
         while (minAmt[rSp] > a) rSp++;
         r = rSp;
@@ -207,38 +224,59 @@ function makeUnrolledApplier(grid, minAmt) {
         r = rCr;
         dc = sign;
       }
-      const ds = dc * a;
-      const off = a > WEIGHT_THRESHOLD ? 2 : 0;
-      if (tot) { totals[off] += dc; totals[off + 1] += ds; }
+      let ds = dc * a;
+      const large = a > WEIGHT_THRESHOLD;
+      const off = large ? 2 : 0;
       const c = HH[i] >>> 6;
-      const spendHeat = heatOn && s < 0 && (own === null || ownerSpend(own, a, HH[i]));
-      const add = spendHeat ? a / 1e8 : 0;
+      let nh = 0; // spends of this run that leave heat
+      if (heatOn && spend) {
+        if (own !== null) while (ownAmts[oi] > a) oi++;
+        if (own === null || (ownAmts[oi] === a && ownerSpend(own, a, HH[i]))) adds[nh++] = a / 1e8;
+      }
+      // The changes that follow in the same cell (row, column and weight class) are applied with
+      // this one. Their satoshi are summed first, which is exact: these are integers and a
+      // chain's sums stay below 2^53 (the supply is 2.1e15 sat). Each spend still adds its own
+      // heat, in order.
+      let m = 1;
+      for (let j = i + 1; j < n; j++, m++) {
+        const a2 = spend ? -S[j] : S[j];
+        if (!(a2 > 0) || (HH[j] >>> 6) !== c || (a2 > WEIGHT_THRESHOLD) !== large) break;
+        if (spend ? minAmt[r] > a2 : r > 0 && minAmt[r - 1] <= a2) break;
+        if (heatOn && spend) {
+          if (own !== null) while (ownAmts[oi] > a2) oi++;
+          if (own === null || (ownAmts[oi] === a2 && ownerSpend(own, a2, HH[j]))) adds[nh++] = a2 / 1e8;
+        }
+        ds += dc * a2;
+      }
+      i += m - 1;
+      dc *= m;
+      if (tot) { totals[off] += dc; totals[off + 1] += ds; }
       let slot;
       let col;
       let row;
       let li;
       slot = slotOf[F0 + (r >>> 8) * X0 + (c >>> 8)];
-      if (slot !== null) { li = ((r & 255) << 8) | (c & 255); touch(slot, li, off, dc, ds); if (spendHeat) touchHeat(slot, li, add, hb, decay, hl); }
+      if (slot !== null) { li = ((r & 255) << 8) | (c & 255); touch(slot, li, off, dc, ds); for (let k = 0; k < nh; k++) touchHeat(slot, li, adds[k], hb, decay, hl); }
       col = c >>> 1; row = r >>> 1;
       slot = slotOf[F1 + (row >>> 8) * X1 + (col >>> 8)];
-      if (slot !== null) { li = ((row & 255) << 8) | (col & 255); touch(slot, li, off, dc, ds); if (spendHeat) touchHeat(slot, li, add, hb, decay, hl); }
+      if (slot !== null) { li = ((row & 255) << 8) | (col & 255); touch(slot, li, off, dc, ds); for (let k = 0; k < nh; k++) touchHeat(slot, li, adds[k], hb, decay, hl); }
       col = c >>> 2; row = r >>> 2;
       slot = slotOf[F2 + (row >>> 8) * X2 + (col >>> 8)];
-      if (slot !== null) { li = ((row & 255) << 8) | (col & 255); touch(slot, li, off, dc, ds); if (spendHeat) touchHeat(slot, li, add, hb, decay, hl); }
+      if (slot !== null) { li = ((row & 255) << 8) | (col & 255); touch(slot, li, off, dc, ds); for (let k = 0; k < nh; k++) touchHeat(slot, li, adds[k], hb, decay, hl); }
       col = c >>> 3; row = r >>> 3;
       slot = slotOf[F3 + (row >>> 8) * X3 + (col >>> 8)];
-      if (slot !== null) { li = ((row & 255) << 8) | (col & 255); touch(slot, li, off, dc, ds); if (spendHeat) touchHeat(slot, li, add, hb, decay, hl); }
+      if (slot !== null) { li = ((row & 255) << 8) | (col & 255); touch(slot, li, off, dc, ds); for (let k = 0; k < nh; k++) touchHeat(slot, li, adds[k], hb, decay, hl); }
       row = r >>> 4;
       col = c >>> 4;
       slot = slotOf[F4 + (row >>> 8) * X4 + (col >>> 8)];
-      if (slot !== null) { li = ((row & 255) << 8) | (col & 255); touch(slot, li, off, dc, ds); if (spendHeat) touchHeat(slot, li, add, hb, decay, hl); }
+      if (slot !== null) { li = ((row & 255) << 8) | (col & 255); touch(slot, li, off, dc, ds); for (let k = 0; k < nh; k++) touchHeat(slot, li, adds[k], hb, decay, hl); }
       col = c >>> 5;
       slot = slotOf[F5 + (row >>> 8) * X5 + (col >>> 8)];
-      if (slot !== null) { li = ((row & 255) << 8) | (col & 255); touch(slot, li, off, dc, ds); if (spendHeat) touchHeat(slot, li, add, hb, decay, hl); }
+      if (slot !== null) { li = ((row & 255) << 8) | (col & 255); touch(slot, li, off, dc, ds); for (let k = 0; k < nh; k++) touchHeat(slot, li, adds[k], hb, decay, hl); }
       col = c >>> 6;
       slot = slotOf[F6 + (row >>> 8) * X6 + (col >>> 8)];
-      if (slot !== null) { li = ((row & 255) << 8) | (col & 255); touch(slot, li, off, dc, ds); if (spendHeat) touchHeat(slot, li, add, hb, decay, hl); }
-      applied++;
+      if (slot !== null) { li = ((row & 255) << 8) | (col & 255); touch(slot, li, off, dc, ds); for (let k = 0; k < nh; k++) touchHeat(slot, li, adds[k], hb, decay, hl); }
+      applied += m;
     }
     return applied;
   };

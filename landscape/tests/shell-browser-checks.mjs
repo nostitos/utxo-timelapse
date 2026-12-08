@@ -127,11 +127,14 @@ const SHARE_CHECKS = readFileSync(join(here, 'share-browser.mjs'), 'utf8');
 
 // Recorded /api/landscape/tx answers (tests/fixtures/tx): a 1 -> 2 payment, the transaction that
 // spent its output, a 224 -> 270 CoinJoin, a 1,093-input sweep and the four transactions back from
-// the payment (follow-back.json), and a transaction paying OKX (exchange.json). The tx checks seed them.
-const TX_ANSWERS = ['payment', 'payment-spender', 'coinjoin', 'sweep-1093', 'follow-back', 'exchange'].map((n) => readFileSync(join(here, 'fixtures', 'tx', n + '.json'), 'utf8'));
+// the payment (follow-back.json), a transaction paying OKX (exchange.json), and one coin moved to the
+// next amount row three blocks after it was made (hop.json). The tx checks seed them.
+const TX_ANSWERS = ['payment', 'payment-spender', 'coinjoin', 'sweep-1093', 'follow-back', 'exchange', 'hop'].map((n) => readFileSync(join(here, 'fixtures', 'tx', n + '.json'), 'utf8'));
 const TX_PRELUDE = 'const TX_FIXTURES = [' + TX_ANSWERS.join(',') + '];\n' +
   'for (const a of TX_FIXTURES.flat()) L.tx.seed(a);\n' +
-  'const TX = { payment: TX_FIXTURES[0].txid, spender: TX_FIXTURES[1].txid, coinjoin: TX_FIXTURES[2].txid, sweep: TX_FIXTURES[3].txid, back: TX_FIXTURES[4].map((a) => a.txid), exchange: TX_FIXTURES[5].txid };\n';
+  // The camera goes to an opened transaction only while Follow is on.
+  'L.follow.set(true);\n' +
+  'const TX = { payment: TX_FIXTURES[0].txid, spender: TX_FIXTURES[1].txid, coinjoin: TX_FIXTURES[2].txid, sweep: TX_FIXTURES[3].txid, back: TX_FIXTURES[4].map((a) => a.txid), exchange: TX_FIXTURES[5].txid, hop: TX_FIXTURES[6].txid };\n';
 
 
 // Device balance (device-balance checks): Landscape at block 840,000 from the middle camera of the
@@ -1165,6 +1168,15 @@ const CHECKS = [
       L.settings.set('owners.dim', 0.5); await sleep(150);
       out.dimShown = (document.querySelector('#owners .ow-dim output') || {}).textContent || '';
       L.settings.set('owners.dim', 0.2); await sleep(150);
+      // Dim the rest stops at 10% (darker is black shapes hiding the lit outputs); a link's lower value is raised.
+      L.settings.set('owners.dim', 0.02); out.dimFloor = L.settings.get('owners.dim'); L.settings.set('owners.dim', 0.2);
+      out.dimMin = (document.querySelector('#owners [data-dim]') || {}).min;
+      // The Column width slider sets geo.columnWidth and shows it.
+      const ws = document.querySelector('#owners [data-width]');
+      if (ws) { ws.value = '2.5'; ws.dispatchEvent(new Event('input', { bubbles: true })); }
+      out.widthSet = L.settings.get('geo.columnWidth');
+      out.widthShown = ws ? ws.parentElement.querySelector('output').textContent : '';
+      L.settings.set('geo.columnWidth', 1); await sleep(150);
       btn.click(); await sleep(100);
       const lit = await settled(800, 15000);
       out.hash = location.hash.includes('own=' + ent.id);
@@ -1283,6 +1295,8 @@ const CHECKS = [
       ['only the owner\u2019s spends flash: ' + v.flashesLit + ' flashes with it lit, ' + v.flashesAll + ' without', v.flashesAll > 0 && v.flashesLit * 3 < v.flashesAll],
       ['its flashes are larger: ' + v.flashPxLit + ' px minimum on average, against ' + v.flashPxAll + ' px', v.flashPxLit > 2 * v.flashPxAll],
       ['the open menu follows Dim the rest (' + v.dimShown + ')', v.dimShown === '50%'],
+      ['Dim the rest stops at 10% (' + v.dimFloor + ', slider min ' + v.dimMin + ')', v.dimFloor === 0.1 && v.dimMin === '0.1'],
+      ['the Column width slider sets the column width (' + v.widthSet + ', ' + v.widthShown + ')', v.widthSet === 2.5 && v.widthShown === '2.5\u00d7'],
       ['wider columns cover more of the screen: ' + v.widthPx1 + ' \u2192 ' + v.widthPx25 + ' owner-coloured pixels at width 1 and 2.5', v.widthPx1 > 1000 && v.widthPx25 > 1.3 * v.widthPx1],
       ['every spent cell of a drained hot wallet flashes (' + v.drainFlashes + ' at block 973,732)', v.drainFlashes === undefined || v.drainFlashes > 100],
     ],
@@ -1359,6 +1373,57 @@ const CHECKS = [
     ],
   },
   {
+    name: 'types',
+    shot: 'types.png',
+    timeout: 120000,
+    // The Types section, when the server has type data (serve.mjs --types, or the Worker's
+    // /types/index.json): a second dataset in the Owners menu, lit one kind at a time.
+    script: `
+      const out = {};
+      const t0 = performance.now();
+      while (!L.owners.sets.some((s) => s.kind === 'types') && performance.now() - t0 < 8000) await sleep(100);
+      const types = L.owners.sets.find((s) => s.kind === 'types');
+      out.available = !!types;
+      if (!types) return out;
+      const exchanges = L.owners.sets.find((s) => s.kind === 'owners');
+      const ent = types.manifest.entities[0];
+      out.entity = ent.id;
+      await L.seek(Math.min(tip, types.manifest.tip)); await idle();
+      L.controls.setPose(POSES.map);
+      await settled(800, 15000);
+      const btn = document.querySelector('#timeline [data-act="owners"]');
+      out.buttonShown = !!btn && !btn.hidden;
+      if (exchanges) { L.owners.set([exchanges.manifest.entities[0].id]); await sleep(200); }
+      btn.click(); await sleep(250);
+      out.headings = [...document.querySelectorAll('#owners h3')].map((h) => h.firstChild.textContent.trim());
+      document.querySelector('#owners [data-owner="' + ent.id + '"]').click();
+      const lit = () => { const m = L.replay.meta && L.replay.meta.owners; return m && m.active && m.entities.length === types.manifest.entities.length; };
+      const t1 = performance.now();
+      while (!lit() && performance.now() - t1 < 30000) await sleep(100);
+      await sleep(300);
+      out.visible = L.owners.visible;
+      out.checked = [...document.querySelectorAll('#owners [data-owner]:checked')].map((b) => b.dataset.owner);
+      out.row = (document.querySelector('#owners [data-owner="' + ent.id + '"]').closest('.ow-item') || {}).innerText || '';
+      out.sources = (document.querySelector('#owners .ow-sources') || {}).innerText || '';
+      btn.click(); await sleep(100);
+      await settled(800, 15000);
+      out.hash = (location.hash.match(/own=([^&]*)/) || [])[1] || '';
+      out.legend = (document.querySelector('#legend .lg-owners') || {}).innerText || '';
+      if (exchanges) { L.owners.set([exchanges.manifest.entities[0].id]); await sleep(300); out.back = L.owners.visible; }
+      L.owners.set([]);
+      return out;`,
+    expect: (v) => !v.available ? [['no type data on this server', true]] : [
+      ['the Owners button is shown', v.buttonShown],
+      ['the menu has a Types section: ' + JSON.stringify(v.headings), v.headings.includes('Types')],
+      ['lighting a type leaves only it lit: ' + JSON.stringify(v.checked), v.checked.length === 1 && v.checked[0] === v.entity && v.visible.join() === v.entity],
+      ['its row shows what it holds: ' + JSON.stringify(v.row), /outputs \u00b7 /.test(v.row)],
+      ['the link names it: own=' + v.hash, v.hash === v.entity],
+      ['the legend row is Types: ' + JSON.stringify(v.legend), /^types/i.test(v.legend)],
+      ['the sources name the transaction list', /CRoCS/.test(v.sources)],
+      ['lighting an owner replaces the type: ' + JSON.stringify(v.back), v.back === undefined || (v.back.length === 1 && v.back[0] !== v.entity)],
+    ],
+  },
+  {
     name: 'owners-flat',
     shot: 'owners-flat.png',
     // Pixel counts assume High; an online first visit starts at Balanced (ui/online.js).
@@ -1375,6 +1440,9 @@ const CHECKS = [
       if (!out.available) return out;
       const ent = L.owners.manifest.entities[0];
       out.entity = ent.id;
+      // On by default; the comparisons below start from the dimmed view with it off.
+      out.byDefault = L.settings.get('owners.flat');
+      L.settings.set('owners.flat', false);
       await L.seek(tip); await idle();
       L.controls.setPose(POSES.map);
       L.owners.set([ent.id]);
@@ -1393,6 +1461,7 @@ const CHECKS = [
       };
       const dimmed = await settled(800, 15000);
       out.dimmed = kinds();
+      out.hashOff = location.hash.includes('owners.flat=0');
       const btn = document.querySelector('#timeline [data-act="owners"]');
       btn.click(); await sleep(250);
       const box = document.querySelector('#owners [data-flat]');
@@ -1405,7 +1474,7 @@ const CHECKS = [
       const flat = await settled(800, 15000);
       out.flat = kinds();
       out.legend = (document.querySelector('#legend .lg-owners') || {}).innerText || '';
-      out.hash = location.hash.includes('owners.flat=');
+      out.hash = !location.hash.includes('owners.flat=');
       out.flatChanged = Math.round(gridDiff(dimmed, flat) * 100) / 100;
       // The owner's own cells keep their height.
       let own = null;
@@ -1472,7 +1541,8 @@ const CHECKS = [
       ['the Owners menu has a Flatten the rest checkbox that sets owners.flat', v.box && v.setting === true],
       ['Dim the rest stays on with it', v.dimEnabled],
       ['the legend says the rest is flat: ' + JSON.stringify(v.legend), /the rest flat at 20%/.test(v.legend)],
-      ['the link keeps owners.flat', v.hash],
+      ['Flatten the rest is on by default', v.byDefault === true],
+      ['the link names owners.flat only while it is off', v.hashOff && v.hash],
       ['dimmed, every coloured cell has height: ' + JSON.stringify(v.dimmed), v.dimmed.flat === 0 && v.dimmed.tall > 0],
       ['flattened, the rest keeps its colour without height: ' + JSON.stringify(v.flat), v.flat.flat > v.flat.tall && v.flat.flat > 20],
       ['the view changes (mean RGB difference ' + v.flatChanged + ')', v.flatChanged > 0.5],
@@ -1482,6 +1552,86 @@ const CHECKS = [
       ['hidden and flat differ (mean RGB difference ' + v.hideDiffers + ')', v.hideDiffers > 1],
       ['near the camera the flat rest keeps its terrain where columns stand: ' + v.columns + ' columns, ' + Math.round(v.kept * 100) + '% of ' + v.blue + ' blue pixels kept', v.columns > 0 && v.blue > 1000 && v.kept > 0.55],
       ['turning it off restores the dimmed view (difference ' + v.restored + ')', v.restored < 3],
+    ],
+  },
+  {
+    name: 'owners-cells',
+    query: 'startup=high',
+    timeout: 120000,
+    // A lone lit cell is a solid block at least 3 px wide, on the smooth surface and as a column (OWNER_MIN_PX in
+    // render/terrain/heightfield.js): without it sparse owners thin out to single pixels as the
+    // camera nears, and with half of each cell unlit (a branch-scoped value in the shader) the block has holes.
+    script: `
+      const out = {};
+      const t0 = performance.now();
+      while (!L.owners.manifest && performance.now() - t0 < 8000) await sleep(100);
+      const set = L.owners.sets.find((s) => s.kind === 'types') || L.owners.sets[0];
+      out.available = !!set;
+      if (!set) return out;
+      // A sparse type (the last one, JoinMarket) has lone cells; an exchange outside Other exchanges keeps its own colour.
+      const ent = set.manifest.entities[set.kind === 'types' ? set.manifest.entities.length - 1 : 0];
+      out.entity = ent.id;
+      await L.seek(Math.min(tip, set.manifest.tip)); await idle();
+      L.controls.setPose(POSES.map);
+      L.owners.set([ent.id]);
+      const t1 = performance.now();
+      while (!(L.replay.meta && L.replay.meta.owners && L.replay.meta.owners.active) && performance.now() - t1 < 30000) await sleep(100);
+      await settled(800, 15000);
+      const T = L.view.terrain; const A = T.atlas; const cam = L.view.camera; const v = cam.position.clone();
+      const rgb = [1, 3, 5].map((i) => parseInt(ent.color.slice(i, i + 2), 16));
+      // Lit like the entity: bright and leaning toward its hue (tone mapping pales it; a grid line is neutral).
+      const tint = rgb.map((c) => c / (rgb[0] + rgb[1] + rgb[2]) - 1 / 3);
+      const lit = (d, i) => { const s = d[i] + d[i + 1] + d[i + 2]; return s > 240 && (d[i] / s - 1 / 3) * tint[0] + (d[i + 1] / s - 1 / 3) * tint[1] + (d[i + 2] / s - 1 / 3) * tint[2] > 0.004; };
+      // Lone lit cells of the drawn tiles within radius px of the middle of the view, where the camera
+      // looks straight down on them: each one's lit pixels and where it is.
+      const measure = async (radius) => {
+        const img = (await frameImage(1600, 900)).getContext('2d');
+        const cells = [];
+        for (const [id] of T.drawn) {
+          const slot = A.slotOf(id); if (slot < 0 || cells.length >= 8) continue;
+          const lv = L.grid.levels.findIndex((g) => id >= g.firstTile && id < g.firstTile + g.tilesX * g.tilesY);
+          const g = L.grid.levels[lv]; const k = id - g.firstTile;
+          const col0 = (k % g.tilesX) * 256; const row0 = Math.floor(k / g.tilesX) * 256;
+          const code = (lx, ly) => A.ownerData[slot * 258 * 258 + (ly + 1) * 258 + lx + 1] >>> 24;
+          for (let ly = 7; ly < 249 && cells.length < 8; ly++) for (let lx = 7; lx < 249 && cells.length < 8; lx++) {
+            if (!code(lx, ly)) continue;
+            let alone = true;
+            // Nothing else lit within 7 cells, so the 13 px window holds this cell alone (a cell is at least 1 px).
+            for (let b = -7; b <= 7 && alone; b++) for (let a = -7; a <= 7 && alone; a++) if ((a || b) && code(lx + a, ly + b)) alone = false;
+            if (!alone) continue;
+            const x = (col0 + lx + 0.5) * 0.064 * 2 ** g.columnShift; const z = (row0 + ly + 0.5) * 0.1 * 2 ** g.rowShift;
+            v.set(x, 0, z).project(cam);
+            const sx = Math.round((v.x + 1) * 800); const sy = Math.round((1 - v.y) * 450);
+            if (Math.hypot(sx - 800, sy - 450) > radius) continue;
+            const d = img.getImageData(sx - 6, sy - 6, 13, 13).data;
+            let n = 0; let x0 = 13; let x1 = -1; let y0 = 13; let y1 = -1;
+            for (let y = 0; y < 13; y++) for (let x = 0; x < 13; x++) if (lit(d, (y * 13 + x) * 4)) { n++; x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); }
+            cells.push({ level: lv, px: n, w: x1 - x0 + 1, h: y1 - y0 + 1, x: Math.round(x * 1000) / 1000, z: Math.round(z * 1000) / 1000 });
+          }
+        }
+        return cells;
+      };
+      out.cells = await measure(250);
+      // Lower, over one of them, level 0 is drawn while a cell is still under 4 px wide: with Flatten the
+      // rest (the default) the lit cells stand there as columns, as wide; with it off the heightfield draws them.
+      if (out.cells.length) {
+        L.controls.setPose({ ...POSES.map, x: out.cells[0].x, z: out.cells[0].z, y: 40 });
+        await settled(800, 15000);
+        out.columns = L.view.stats.columns;
+        out.columnCells = await measure(250);
+        L.settings.set('owners.flat', false); await settled(800, 15000);
+        out.columnsOff = L.view.stats.columns;
+        L.settings.set('owners.flat', true);
+      }
+
+      L.owners.set([]);
+      return out;`,
+    expect: (v) => !v.available ? [['no owner or type data served: no lit cell to measure', true]] : !v.cells.length ? [['no lone lit cell of ' + v.entity + ' near the middle of this view', true]] : [
+      ['a lone lit cell of ' + v.entity + ' is at least 3 px wide and tall: ' + JSON.stringify(v.cells), v.cells.every((c) => c.w >= 3 && c.h >= 3)],
+      ['and solid, at least 3/4 of its box lit', v.cells.every((c) => c.px >= 0.75 * c.w * c.h)],
+      ['with Flatten the rest, lit cells under 4 px wide stand as columns: ' + v.columns + ' from height 40, ' + v.columnsOff + ' with it off', v.columns > 0 && v.columnsOff === 0],
+      // Away from the middle a column leans across its window, so its box is not solid: 9 lit pixels then.
+      ['a lone column there is at least 3 px wide and tall: ' + JSON.stringify(v.columnCells), v.columnCells.length > 0 && v.columnCells.every((c) => c.w >= 3 && c.h >= 3 && c.px >= 9)],
     ],
   },
   {
@@ -1525,6 +1675,13 @@ const CHECKS = [
       for (let t = 0; t < 150 && L.tx.state.txid !== TX.coinjoin; t++) await sleep(100);
       await idle(); await sleep(900);
       out.link = { txid: L.tx.state.txid, block: L.replay.block, playing: L.playback.state.playing };
+      // With Follow off the camera stays where it is; Fly to it goes there.
+      L.follow.set(false); await sleep(300);
+      { const p0 = L.controls.getPose(); await L.tx.open(TX.sweep); await idle(); await sleep(900); const p1 = L.controls.getPose();
+        out.stay = { moved: Math.hypot(p1.x - p0.x, p1.y - p0.y, p1.z - p0.z), txid: L.tx.state.txid === TX.sweep };
+        document.querySelector('#inspector [data-tx-frame]').click(); await sleep(2500); await idle(); const p2 = L.controls.getPose();
+        out.stay.flew = Math.hypot(p2.x - p1.x, p2.y - p1.y, p2.z - p1.z); out.stay.framing = framing(); }
+      L.follow.set(true);
       // A transaction no answer covers: the lookup fails (no explorer locally, none such online) and nothing is drawn.
       await L.tx.open('ff'.repeat(32));
       out.missing = { failure: !!L.tx.state.failure, vertices: L.tx.state.vertices, card: L.tx.state.cardShown };
@@ -1539,11 +1696,12 @@ const CHECKS = [
       ['the bridge and ' + Math.round(v.coinjoin.framing.share * 100) + '% of ' + v.coinjoin.framing.n + ' framed points show beside the card', v.coinjoin.framing.bridge && v.coinjoin.framing.share >= 0.95],
       ['nothing is drawn a block earlier, and the card offers its block', v.before.vertices === 0 && v.before.go],
       ['Go to block returns and draws it again', v.back.block === 974290 && v.back.vertices > 1000],
-      ['the 1,093-input sweep keeps at most 300 ribbons a side (' + JSON.stringify(v.sweep.ribbons) + ')', v.sweep.ribbons.in <= 300 && v.sweep.ribbons.in >= 200 && v.sweep.ribbons.rest === 6],
+      ['the 1,093-input sweep draws a ribbon for every input cell, within 1,000 a side (' + JSON.stringify(v.sweep.ribbons) + ')', v.sweep.ribbons.in <= 1000 && v.sweep.ribbons.in >= 300 && v.sweep.ribbons.rest === 6],
       ['the sweep frames its bridge and ' + Math.round(v.sweep.framing.share * 100) + '% of its framed points', v.sweep.framing.bridge && v.sweep.framing.share >= 0.9],
       ['Esc closes it: no ribbons, no card, no tx in the address', !v.closed.txid && v.closed.vertices === 0 && !v.closed.card && v.closed.hidden && !v.closed.hash],
       ['a txid typed in the block field opens it at its block, framed (' + Math.round(v.field.framing.share * 100) + '%)', v.field.txid && v.field.block === 974300 && v.field.framing.bridge && v.field.framing.share >= 0.95],
       ['a #tx= link opens it paused at its block', v.link.txid && v.link.block === 974290 && !v.link.playing],
+      ['with Follow off the camera stays (' + v.stay.moved.toFixed(3) + ') and Fly to it goes there (' + v.stay.flew.toFixed(1) + ')', v.stay.txid && v.stay.moved < 1e-3 && v.stay.flew > 1 && v.stay.framing.bridge],
       ['a failed lookup draws nothing and says so', v.missing.failure && v.missing.vertices === 0 && v.missing.card],
       ['no frame errors', !v.frameError],
     ],
@@ -1581,9 +1739,12 @@ const CHECKS = [
       }
       S.applyPreset('High');
       return out;`,
+    // The arch of this coinjoin covers 3,000 to 5,500 pixels, look by look (the high bridge before it covered over 4,000); ribbons a look hides leave a few hundred.
     expect: (v) => v.skipped ? [['dataset tip ' + v.tip + ' is before the recorded transactions; skipped', true]] : [
-      ...Object.entries(v.looks).map(([look, px]) => [look + ': the ribbons stand out from the terrain at ' + px + ' pixels of 230,400', px >= 4000]),
-      ...Object.entries(v.quality).map(([q, r]) => [q + ': drawn without frame errors (' + r.px + ' pixels)', r.px >= 4000 && !r.frameError]),
+      // The camera frames the whole CoinJoin, every ribbon, from about 116 units: 1,300 to 2,600 pixels in a test on
+      // 25 November 2026 (3,000 to 5,000 while it framed 98% of the value from nearer).
+      ...Object.entries(v.looks).map(([look, px]) => [look + ': the ribbons stand out from the terrain at ' + px + ' pixels of 230,400', px >= 1000]),
+      ...Object.entries(v.quality).map(([q, r]) => [q + ': drawn without frame errors (' + r.px + ' pixels)', r.px >= 1000 && !r.frameError]),
     ],
   },
   {
@@ -1600,7 +1761,7 @@ const CHECKS = [
       for (let t = 0; t < 100 && L.tx.state.txid !== TX.spender; t++) await sleep(100);
       await idle(); await sleep(900);
       const marked = card().querySelector('tr.tx-marked');
-      out.forward = { txid: L.tx.state.txid, block: L.replay.block, trail: L.tx.state.trail, marked: marked ? marked.querySelector('[data-tx-open]')?.dataset.txOpen : null, first: card().querySelector('tbody tr') === marked };
+      out.forward = { trailGhosts: L.tx.state.trailDrawn.ghosts, txid: L.tx.state.txid, block: L.replay.block, trail: L.tx.state.trail, marked: marked ? marked.querySelector('[data-tx-open]')?.dataset.txOpen : null, first: card().querySelector('tbody tr') === marked };
       marked.querySelector('[data-tx-open]').click();
       for (let t = 0; t < 100 && L.tx.state.txid !== TX.payment; t++) await sleep(100);
       await idle(); await sleep(900);
@@ -1617,9 +1778,18 @@ const CHECKS = [
       canvas.dispatchEvent(new PointerEvent('pointermove', { clientX: p.x, clientY: p.y, bubbles: true }));
       await sleep(300);
       out.ribbonLights = { want: id, lit: L.tx.state.highlighted, hot: !!card().querySelector('tr.tx-hot[data-r="' + id + '"]') };
+      const tipEl = document.querySelector('#labels .tx-tip');
+      const tipText = () => [...tipEl.children].map((c) => c.textContent).join(' | ');
+      out.tip = { shown: !tipEl.hidden, text: tipText(), pointer: canvas.classList.contains('tx-over'), key: !!tipEl.querySelector('.tx-key-in, .tx-key-out') };
+      // The selected coin's ribbon and the card's key say what amber means.
+      const mp = L.tx.screenPoint(Number(card().querySelector('tbody tr.tx-marked[data-r]')?.dataset.r ?? -1));
+      if (mp) canvas.dispatchEvent(new PointerEvent('pointermove', { clientX: mp.x, clientY: mp.y, bubbles: true }));
+      await sleep(300);
+      out.colours = { tip: tipText(), amber: !!tipEl.querySelector('.tx-key-mark'), legend: card().querySelector('.tx-legend')?.textContent || '' };
       canvas.dispatchEvent(new PointerEvent('pointerleave'));
       await sleep(200);
       out.cleared = L.tx.state.highlighted;
+      out.tipGone = tipEl.hidden && !canvas.classList.contains('tx-over');
       // The card's share button opens the dialog on the transaction.
       card().querySelector('[data-tx-share]').click();
       await sleep(300);
@@ -1637,15 +1807,29 @@ const CHECKS = [
         await sleep(300);
         out.cell.cardBack = L.tx.state.cardShown && L.tx.state.txid === TX.payment;
       }
+      // A click on a ribbon hops along its coin; the cell behind it stays closed.
+      const hopRow = card().querySelector('tbody tr[data-r="' + id + '"] [data-tx-open]');
+      const q = L.tx.screenPoint(id);
+      if (hopRow && q) {
+        const want = hopRow.dataset.txOpen;
+        for (const type of ['pointerdown', 'pointerup']) canvas.dispatchEvent(new PointerEvent(type, { clientX: q.x, clientY: q.y, pointerId: 1, button: 0, bubbles: true }));
+        for (let t = 0; t < 100 && L.tx.state.txid !== want; t++) await sleep(100);
+        await idle(); await sleep(600);
+        out.click = { hopped: L.tx.state.txid === want, cardShown: L.tx.state.cardShown, cell: L.ui.inspector.isOpen, trail: L.tx.state.trail.length };
+      }
       out.frameError = L.frameError || null;
       return out;`,
     expect: (v) => v.skipped ? [['dataset tip ' + v.tip + ' is before the recorded transactions; skipped', true]] : [
       ['tx → opens the spender at its block with the payment as a trail', v.forward.txid && v.forward.block === 974359 && v.forward.trail.length === 1],
+      ['the payment in the trail keeps the placeholders of its spent coins (' + v.forward.trailGhosts + ')', v.forward.trailGhosts >= 1],
       ['the coin followed is marked and listed first', v.forward.marked && v.forward.first],
-      ['← tx goes back along that coin; the trail keeps the spender', v.back.block === 974300 && v.back.trail.length === 1 && v.back.trail[0] === v.forward.txid && v.back.note],
+      ['← tx goes back along that coin without rewinding; the trail keeps the spender', v.back.block === 974359 && v.back.trail.length === 1 && v.back.trail[0] === v.forward.txid && v.back.note],
       ['a row lights its ribbon', v.rowLights],
       ['a ribbon under the pointer lights it and its row (' + JSON.stringify(v.ribbonLights) + ')', v.ribbonLights.lit === v.ribbonLights.want && v.ribbonLights.hot],
-      ['leaving the canvas clears the light', v.cleared === -1],
+      ['the ribbon under the pointer says what it carries and what a click opens (' + v.tip.text + ')', v.tip.shown && v.tip.pointer && v.tip.key && /(Input|Output|inputs|outputs) \u00b7 .*(BTC|sat)/.test(v.tip.text)],
+      ['the selected coin\u2019s ribbon and the card\u2019s key say what the colours mean (' + v.colours.tip + ' / ' + v.colours.legend + ')', v.colours.amber && /selected coin/.test(v.colours.tip) && /coins spent.*coins made.*your selected coin/.test(v.colours.legend)],
+      ['leaving the canvas clears the light and the tip', v.cleared === -1 && v.tipGone],
+      ['a click on a ribbon hops along its coin and leaves the cell behind closed (' + JSON.stringify(v.click) + ')', v.click && v.click.hopped && v.click.cardShown && !v.click.cell && v.click.trail >= 1],
       ['the card shares the transaction, paused', v.share.open && v.share.tx && /[#&]tx=[0-9a-f]{64}/.test(v.share.link) && !/play=1/.test(v.share.link)],
       ...(v.cell.found ? [
         ['a cell opened over the transaction takes the panel and offers Trace (' + v.cell.trace + ' buttons)', v.cell.cardHidden && v.cell.trace > 0],
@@ -1676,6 +1860,18 @@ const CHECKS = [
       card().querySelector('[data-tx-pulse]').click();
       await sleep(150);
       out.pulse.replay = L.tx.state.pulsing;
+      // Step back is one hop at once; with Animation off no pulse runs and Follow hops without waiting for one.
+      { const from = L.tx.state.txid; card().querySelector('[data-tx-step="back"]').click();
+        for (let t = 0; t < 100 && L.tx.state.txid === from; t++) await sleep(100);
+        await idle(); await sleep(400);
+        out.step = { hopped: L.tx.state.txid === TX.back[0], following: L.tx.state.following };
+        card().querySelector('[data-tx-fast]').click(); await sleep(100);
+        const t0 = performance.now(); card().querySelector('[data-tx-follow="back"]').click();
+        for (let t = 0; t < 300 && L.tx.state.txid !== TX.back[2]; t++) await sleep(20);
+        out.fast = { on: L.tx.state.fast, reached: L.tx.state.txid === TX.back[2], ms: Math.round(performance.now() - t0), pulsing: L.tx.state.pulsing };
+        card().querySelector('[data-tx-stop]')?.click(); await sleep(300);
+        card().querySelector('[data-tx-fast]').click();
+        await L.tx.open(from); await idle(); await sleep(3200); }
       // Follow back three transactions, then stop.
       card().querySelector('[data-tx-follow="back"]').click();
       await sleep(100);
@@ -1695,17 +1891,40 @@ const CHECKS = [
       out.hollow = { block: L.replay.block, ribbons: L.tx.state.ribbons, note: /ribbons are hollow/.test(card().textContent) };
       await L.seek(974300); await idle(); await sleep(1200);
       out.notHollow = L.tx.state.ribbons.hollow;
+      // A coin that stays where it was (one amount row on) is drawn as a hop, as an arch when the setting says so,
+      // and Fly to it frames it from near. With change far away it is still a hop where the value stays, the change
+      // has its own arc, and Fly to it frames both.
+      await L.tx.open(TX.hop); await idle(); await sleep(600);
+      out.hop = { auto: L.tx.state.shape };
+      L.settings.set('tx.shape', 'arch'); await sleep(900);
+      out.hop.arch = L.tx.state.shape;
+      L.settings.set('tx.shape', 'auto'); await sleep(900);
+      card().querySelector('[data-tx-frame]').click(); await sleep(4500);
+      { const b = L.tx.framed().bridge, p = L.controls.getPose();
+        out.hop.back = L.tx.state.shape;
+        out.hop.distance = Math.hypot(p.x - b[0][0], p.y - b[0][1], p.z - b[0][2]); }
+      await L.tx.open(TX.back[1]); await idle(); await sleep(600);
+      card().querySelector('[data-tx-frame]').click(); await sleep(4500);
+      { const b = L.tx.framed(), p = L.controls.getPose(), zs = b.points.map((q) => q[2]);
+        out.hop.change = { shape: L.tx.state.shape, ribbons: L.tx.state.ribbons, bridge: Math.hypot(b.bridge[1][0] - b.bridge[0][0], b.bridge[1][2] - b.bridge[0][2]),
+          reach: Math.max(...zs) - Math.min(...zs), distance: Math.hypot(p.x - b.bridge[0][0], p.y - b.bridge[0][1], p.z - b.bridge[0][2]) }; }
       out.frameError = L.frameError || null;
       return out;`,
     expect: (v) => v.skipped ? [['dataset tip ' + v.tip + ' is before the recorded transactions; skipped', true]] : [
       ['a pulse runs when a transaction opens and ends', v.pulse.opened && v.pulse.done],
       ['after the pulse the parked view stops drawing', v.pulse.idle],
       ['Replay the flow runs it again', v.pulse.replay],
+      ['Step back makes one hop and does not start following', v.step.hopped && v.step.following === null],
+      ['with Animation off, Follow reaches the third transaction without a pulse (' + v.fast.ms + ' ms)', v.fast.on && v.fast.reached && !v.fast.pulsing && v.fast.ms < 2400],
       ['Follow back runs and offers Stop', v.following.on === 'back' && v.following.stopButton],
       ['it walks three transactions back on its own (' + v.following.trail.length + ' in the trail, block ' + v.following.block + ')',
-        v.following.reached && v.following.block === 974192 && v.following.trail.length === 3 && v.following.marked],
+        v.following.reached && v.following.block === 974300 && v.following.trail.length === 3 && v.following.marked],
       ['Stop ends it where it is', v.following.stopped.on === null && v.following.stopped.inChain],
+      ['a coin that stays where it was is drawn as a hop, as an arch when Transaction shape says so (' + JSON.stringify({ ...v.hop, change: undefined }) + ')', v.hop.auto === 'hop' && v.hop.arch === 'arch' && v.hop.back === 'hop'],
+      ['with change far away it is a hop where the value stays, no bar to loop to, and Fly to it frames the change too (' + JSON.stringify(v.hop.change) + ')', v.hop.change.shape === 'hop' && v.hop.change.ribbons.out === 2 && v.hop.change.bridge < 0.2 && v.hop.change.reach > 20 && v.hop.change.distance > 20],
+      ['Fly to it frames a hop from near, with the columns round it (' + v.hop.distance.toFixed(2) + ' units)', v.hop.distance >= 1 && v.hop.distance < 6],
       ['outputs spent by the block shown are hollow (' + JSON.stringify(v.hollow.ribbons) + ')', v.hollow.block === 974600 && v.hollow.ribbons.hollow === 2 && v.hollow.note],
+      ['coins gone by the block shown have placeholder columns (' + v.hollow.ribbons.ghosts + ')', v.hollow.ribbons.ghosts >= 2],
       ['at the transaction\u2019s own block none are', v.notHollow === 0],
       ['no frame errors', !v.frameError],
     ],
@@ -1736,6 +1955,17 @@ const CHECKS = [
       await L.tx.open(TX.payment); await idle();
       for (let t = 0; t < 100 && !/known exchange addresses through/.test(card().textContent); t++) await sleep(100);
       out.auto = /No coin of this transaction pays/.test(card().textContent);
+      // A coinjoin type lit instead (type data): the open card is then about coinjoin outputs and
+      // keeps nothing of the exchange lookup, whose entity numbers mean other things there.
+      const types = (L.owners.sets || []).find((s) => s.kind === 'types');
+      if (types) {
+        await L.tx.open(TX.exchange); await idle();
+        for (let t = 0; t < 100 && !card().querySelector('.tx-owners'); t++) await sleep(100);
+        L.owners.set([types.manifest.entities[0].id]);
+        for (let t = 0; t < 300 && !/coinjoin transactions through block/.test(card().textContent); t++) await sleep(100);
+        out.typesCard = (card().textContent.match(/[^.]*coinjoin transactions through block[^.]*\./) || [''])[0];
+        out.typesStale = /exchange|OKX/i.test(card().textContent);
+      }
       L.owners.set([]);
       await sleep(500);
       out.frameError = L.frameError || null;
@@ -1747,6 +1977,7 @@ const CHECKS = [
       ['the ribbons take its colour next to its coins (' + v.stretches + ' vertices)', v.stretches > 0],
       ['Light lights OKX in the Owners view', v.lit.includes('okx')],
       ['with the Owners view lit, a transaction opens with its coins looked up', v.auto],
+      ...(v.typesCard === undefined ? [] : [['with a coinjoin type lit, the card is about coinjoin outputs alone: ' + JSON.stringify(v.typesCard), /coinjoin transactions through block/.test(v.typesCard) && !v.typesStale]]),
       ['no frame errors', !v.frameError],
     ],
   },

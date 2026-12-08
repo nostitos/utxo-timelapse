@@ -675,13 +675,13 @@ await check('guide film: from R2 with ranges, immutable, never from static asset
 });
 
 // Owner data in both release states: the same Worker source, loaded from a temporary copy
-// whose release.js overrides owners and retainedOwnersIds of the real release.
-async function workerWith(owners, retainedOwnersIds) {
+// whose release.js overrides owners and retainedOwnersIds (and types) of the real release.
+async function workerWith(owners, retainedOwnersIds, types = null) {
   const src = new URL('../cloudflare/utxo-landscape-worker/src/', import.meta.url);
   const dir = mkdtempSync(join(tmpdir(), 'landscape-worker-check-'));
   writeFileSync(join(dir, 'release.js'), 'import { RELEASE as REAL } from ' + JSON.stringify(new URL('release.js', src).href) + ';\n' +
     'export const RELEASE = Object.freeze({ ...REAL, owners: ' + (owners ? 'Object.freeze(' + JSON.stringify(owners) + ')' : 'null') +
-    ', retainedOwnersIds: Object.freeze(' + JSON.stringify(retainedOwnersIds) + ') });\n');
+    ', retainedOwnersIds: Object.freeze(' + JSON.stringify(retainedOwnersIds) + '), types: ' + JSON.stringify(types) + ' });\n');
   const code = readFileSync(new URL('index.js', src), 'utf8').replaceAll("from '../../", "from '" + new URL('../../', src).href)
     .replace("from './data.js'", "from '" + new URL('data.js', src).href + "'");
   writeFileSync(join(dir, 'index.js'), code);
@@ -880,6 +880,22 @@ await check('pointer in the Worker: a transaction past release.js\'s tip is date
     globalThis.fetch = realFetch;
     objects.delete(POINTER_KEY);
   }
+});
+
+await check('type data: null in the release is 404; published, it is served from landscape/types/', async () => {
+  const t = RELEASE.types;
+  assert.ok(t === null || (Object.isFrozen(t) && OWNERS_ID.test(t.id) && Number.isInteger(t.tip) && t.tip <= RELEASE.dataset.tip), 'RELEASE.types');
+  for (const id of RELEASE.retainedTypesIds) assert.ok(OWNERS_ID.test(id) && id !== (t && t.id), 'retained types id ' + id);
+  assert.equal((await req('/types/index.json', {}, unpublished)).status, 404);
+  assert.equal((await req('/types/' + OWNER + '/long.bin', {}, unpublished)).status, 404);
+  objects.set('landscape/types/' + OWNER + '/long.bin', new Uint8Array(12));
+  const typed = await workerWith(null, [], { id: OWNER, tip: 974310 });
+  assert.deepEqual(await (await req('/types/index.json', {}, typed)).json(), { id: OWNER, url: '/types/' + OWNER + '/', tip: 974310 });
+  const long = await req('/types/' + OWNER + '/long.bin', {}, typed);
+  assert.equal(long.status, 200);
+  assert.equal((await bytes(long)).length, 12);
+  assert.equal((await req('/owners/' + OWNER + '/long.bin', {}, typed)).status, 404, 'a types id is not an owners id');
+  assert.equal((await req('/types/' + OWNER + '/extract.json', {}, typed)).status, 404);
 });
 
 console.log(passed + ' checks passed');

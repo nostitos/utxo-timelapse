@@ -441,7 +441,10 @@ export class OwnerLedger {
     out[0] = out[1] = out[2] = out[3] = 0;
     for (let o = 1; o < 1 + entry[0] * ENTRY_GROUP; o += ENTRY_GROUP) {
       if (!this.visible[entry[o]]) continue;
-      for (let k = 0; k < 4; k++) out[k] += entry[o + 1 + k];
+      out[0] += entry[o + 1];
+      out[1] += entry[o + 2];
+      out[2] += entry[o + 3];
+      out[3] += entry[o + 4];
       any = true;
     }
     return any;

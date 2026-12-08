@@ -4,7 +4,7 @@
 //   labelsElement }) → { object3d, applyFrame, setBlock, update, pick, heightAt, focusDistance,
 //   setDetailAhead, onFlashes, setOwners, drawSignature, stats, dispose }
 import {
-  Group, Mesh, PlaneGeometry, MeshStandardNodeMaterial, MeshBasicNodeMaterial, DoubleSide, Vector3, Matrix4,
+  Group, Mesh, PlaneGeometry, MeshBasicNodeMaterial, DoubleSide, Vector3, Matrix4,
   Color,
 } from 'three/webgpu';
 import { vec3, vec4, uniform, float, positionLocal, smoothstep, mix } from 'three/tsl';
@@ -14,12 +14,12 @@ import { TileAtlas, FLOATS_PER_SLOT } from './atlas.js';
 import { createShading } from './shading.js';
 import { heightOfCpu, heightBoundCpu } from './curve.js';
 import {
-  buildPatchGeometry, buildTerrainMaterial, createPatchInstances, createHeightfieldMesh, MAX_PATCH_INSTANCES, whaleBandEnd,
+  buildPatchGeometry, buildTerrainMaterial, createPatchInstances, createHeightfieldMesh, MAX_PATCH_INSTANCES, whaleBandEnd, TerrainNodeMaterial, OWNER_MIN_PX,
 } from './heightfield.js';
 import {
   selectTiles, cellSize, patchBounds, boxVisible, boxDistance, gazeSlide, PATCH_CELLS, PATCHES_PER_SIDE,
 } from './lod.js';
-import { createColumns, NEAR_PX } from './columns.js';
+import { createColumns, NEAR_PX, OWNER_MAX_CELLS } from './columns.js';
 import { createAxisLabels } from './labels.js';
 import { createFlashes } from './flashes.js';
 import { noGBufferWrites } from '../gbuffer.js';
@@ -169,12 +169,13 @@ export function createTerrain({ renderer, scene, camera, settings, manifest, row
   // ---- floor and now plane ---------------------------------------------------------------
   const U = shading.uniforms;
   const floorReflection = uniform(0);
-  const floorMat = new MeshStandardNodeMaterial();
+  const floorMat = new TerrainNodeMaterial();
   floorMat.name = 'TerrainFloor';
   // Tiles without data are floor; while the owner layer is on, it dims like the empty cells.
   const floorDim = mix(float(1), U.ownersDim, U.ownersOn);
   floorMat.colorNode = vec4(U.ground.mul(U.albedo).mul(floorDim), 1);
   floorMat.emissiveNode = U.ground.mul(U.emissive).mul(floorDim);
+  floorMat.specularDimNode = floorDim;
   floorMat.metalnessNode = floorReflection;
   floorMat.roughnessNode = mix(float(1), float(0.04), floorReflection);
   floorMat.fog = true;
@@ -249,7 +250,7 @@ export function createTerrain({ renderer, scene, camera, settings, manifest, row
   const columnBudgetCap = Math.max(1, Math.min(8000000, capabilities.maxInstances || 8000000));
   function ensureColumns() {
     if (!columns && backend === 'webgpu') {
-      columns = createColumns({ renderer, atlas, shading, grid, maxBudget: columnBudgetCap });
+      columns = createColumns({ renderer, atlas, shading, grid, maxBudget: columnBudgetCap, view: viewU });
       object3d.add(columns.mesh);
     }
     return columns;
@@ -263,12 +264,21 @@ export function createTerrain({ renderer, scene, camera, settings, manifest, row
    * cylinder (nearCells). Cards continue to cells geo.cardPixels wide (cardCells; 0 = off).
    * Returns {focus: [x, z], radiusCells, nearCells, cardCells}.
    */
-  function columnRegion(cam, projScale) {
+  function columnRegion(cam, projScale, threshold, sparse) {
     const o = cam.position;
     const h = Math.max(0, o.y - Math.max(0, heightAt(o.x, o.z)));
     const far = (px) => (0.064 * projScale) / Math.max(0.5, px); // eye distance where a cell is px wide
     const reach = (px, height = h) => (far(px) > height ? Math.sqrt(far(px) ** 2 - height * height) / 0.064 : 0);
-    const px = get('geo.columnPixels') / aheadReach;
+    let px = get('geo.columnPixels');
+    // Sparse (the lit owners alone have height), few cells need a column: columns then stand
+    // wherever level 0 is drawn (out to where level 1 takes over), instead of thin heightfield
+    // spikes beyond geo.columnPixels. The instance budget still shrinks the disc. The columns
+    // then reach past the cards, which leaves no card ring and no gaze slide.
+    if (sparse && grid.levels.length > 1) {
+      const { cw, ch } = cellSize(grid, 1);
+      px = Math.min(px, (threshold * 0.064) / Math.max(cw, ch));
+    }
+    px /= aheadReach;
     const cardPx = get('geo.cardPixels') / aheadReach;
     // Seen from high up, the ground under the camera is off screen or at its bottom edge, so
     // the cards are measured from a point ahead of the eye on its line of sight (gazeSlide) and
@@ -415,7 +425,9 @@ export function createTerrain({ renderer, scene, camera, settings, manifest, row
     // entirely inside it (on resident L0 tiles) are skipped instead of drawn and discarded.
     // Every tile under the disc refines to L0 first, so the columns exist wherever the disc
     // reaches, also when Column distance asks for cells smaller than the terrain's detail.
-    const region = mode.columns ? columnRegion(cam, projScale) : null;
+    const sparse = atlas.ownersOn && !!(get('owners.flat') || get('owners.only'));
+    U.ownersFlat.value = sparse ? 1 : 0;
+    const region = mode.columns ? columnRegion(cam, projScale, threshold, sparse) : null;
     const colR = region ? Math.min(region.radiusCells, columns ? columns.state.budgetCells : Infinity) * 0.064 : 0;
     // The card ring hides the heightfield out to its radius; it adds no tiles (resident L0 only).
     const outR = region ? Math.max(colR, Math.min(region.cardCells, columns ? columns.state.cardBudgetCells : Infinity) * 0.064) : 0;
@@ -492,7 +504,8 @@ export function createTerrain({ renderer, scene, camera, settings, manifest, row
         const py = (b / PATCHES_PER_SIDE) | 0;
         const bb = patchBounds(grid, id, px, py, heightBound(maxV));
         if (!boxVisible(planes, bb)) continue;
-        const hidden = insideColumns(t, px, py);
+        // Sparse, the flat rest between the columns is this surface: nothing to skip.
+        const hidden = sparse ? 0 : insideColumns(t, px, py);
         if (hidden) {
           hiddenPatches++;
           if (hidden === 1 && shadowsOn) list.push({ id, slot, px, py, d: 0, key: 'cardShadow', t });
@@ -739,12 +752,55 @@ export function createTerrain({ renderer, scene, camera, settings, manifest, row
     return heightOfCpu(c[0], (t.row0 + ly) * 2 ** L.rowShift, p);
   }
 
+  /**
+   * Sparse columns (the lit owners alone have height): the surface is the columns as drawn, each
+   * cell's own height over its footprint widened to OWNER_MIN_PX on screen (columns.js), and
+   * flat between them, so hover and the inspector pick the column under the pointer. Returns
+   * the tallest column over (x, z) as {h, col, row} (h 0: none), or null where columns are not
+   * drawn that way. d = drawnTileAt(x, z).
+   */
+  function sparseColumnAt(x, z, d, p) {
+    const cf = U.columnFocus.value;
+    const inDisc = (col, row) => ((col + 0.5) * 0.064 - cf.x) ** 2 + ((row + 0.5) * 0.1 - cf.y) ** 2 < cf.z * cf.z;
+    if (!(U.ownersFlat.value && mode.columns && d.level === 0 && inDisc(d.col, d.row))) return null;
+    const e = viewU.eye.value;
+    const w = (1 - get('geo.columnGap')) * get('geo.columnWidth');
+    const dist = viewU.perspective.value ? Math.hypot(x - e.x, e.y, z - e.z) : 1;
+    const g = Math.min(Math.max(1, (dist * OWNER_MIN_PX) / (viewU.pxPerUnit.value * w * 0.064)), Math.max(1, OWNER_MAX_CELLS / w));
+    const rx = (w * g) / 2; // half a footprint, in cells
+    const rz = get('geo.columnShape') === 'cylinder' ? rx * 0.64 : rx;
+    const best = { h: 0, col: d.col, row: d.row };
+    for (let row = Math.ceil(z / 0.1 - 0.5 - rz); row <= Math.floor(z / 0.1 - 0.5 + rz); row++) {
+      for (let col = Math.ceil(x / 0.064 - 0.5 - rx); col <= Math.floor(x / 0.064 - 0.5 + rx); col++) {
+        const tid = inDisc(col, row) ? tileOfCell(grid, 0, col, row) : -1;
+        if (tid < 0 || !atlas.isResident(tid)) continue;
+        const tt = tid === d.id ? d.t : tileInfo(grid, tid);
+        const h = cellHeightCpu(tid, tt, col - tt.col0, row - tt.row0, p);
+        if (h > best.h) Object.assign(best, { h, col, row });
+      }
+    }
+    return best;
+  }
+
+  /**
+   * The height the cell at (x, z) would have with 'extra' more of the height measure: where the
+   * column stood while coins that are gone were still in it (the transaction view's placeholders).
+   */
+  function heightWith(x, z, extra) {
+    const d = x >= 0 && z >= 0 && x < worldW && z < worldD ? drawnTileAt(x, z) : null;
+    if (!d) return 0;
+    const c = atlas.cell(d.id, d.col - d.t.col0, d.row - d.t.row0);
+    return heightOfCpu((c ? c[0] : 0) + extra, d.row * 2 ** grid.levels[d.level].rowShift, shading.heightParams());
+  }
+
   function heightAt(x, z) {
     if (!(x >= 0 && z >= 0 && x < worldW && z < worldD)) return 0;
     const d = drawnTileAt(x, z);
     if (!d) return 0;
     const p = shading.heightParams();
     const { id, t, cw, ch } = d;
+    const sc = sparseColumnAt(x, z, d, p);
+    if (sc) return sc.h;
     // Stepped cells: the cell's own height (everywhere, or on the whale rows, which reach the
     // far edge of the level cell holding the last whale row: whaleBandEnd).
     const steppedHere = mode.stepped || (mode.whaleSteps && p.whiteRow >= 0 && d.row * 2 ** grid.levels[d.level].rowShift <= p.whiteRow);
@@ -836,7 +892,10 @@ export function createTerrain({ renderer, scene, camera, settings, manifest, row
     const t = intersect(ray);
     if (t === null) return null;
     const p = new Vector3().copy(ray.direction).multiplyScalar(t).add(ray.origin);
-    const c = cellAt(p.x, p.z);
+    // A widened sparse column reaches over its neighbours: the cell is the column's, not the one under the hit.
+    const d = drawnTileAt(p.x, p.z);
+    const sc = d ? sparseColumnAt(p.x, p.z, d, shading.heightParams()) : null;
+    const c = sc && sc.h > 0 ? cellAt((sc.col + 0.5) * 0.064, (sc.row + 0.5) * 0.1) : cellAt(p.x, p.z);
     if (!c) return null;
     return { x: p.x, y: p.y, z: p.z, ...c };
   }
@@ -898,7 +957,7 @@ export function createTerrain({ renderer, scene, camera, settings, manifest, row
   }
 
   return {
-    object3d, applyFrame, setBlock, update, pick, heightAt, focusDistance, setDetailAhead, onFlashes, setOwners, drawSignature, stats, dispose,
+    object3d, applyFrame, setBlock, update, pick, heightAt, heightWith, focusDistance, setDetailAhead, onFlashes, setOwners, drawSignature, stats, dispose,
     // extras for dev pages and tests
     atlas, shading, grid, cellAt, get mode() { return mode; }, get drawn() { return drawn; },
     get meshes() { return { heightfield: [...hfLevels.values()].map((L) => L.mesh), floor, nowPlane, columns: columns ? columns.mesh : null }; },

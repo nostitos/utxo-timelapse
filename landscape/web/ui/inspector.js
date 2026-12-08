@@ -72,10 +72,11 @@ export function createInspector({
   container.addEventListener('click', (e) => {
     if (e.target.closest('[data-close]')) return api.close();
     if (e.target.closest('[data-share-cell]')) return onShare?.();
-    const trace = e.target.closest('[data-trace]');
+    // The whole row opens its output's transaction, unless the click ended a text selection.
+    const trace = e.target.closest('[data-trace]') || (String(getSelection()) ? null : e.target.closest('.in-traceable')?.querySelector('[data-trace]'));
     if (trace) {
-      const [created, sat] = trace.dataset.trace.split(':').map(Number);
-      return void onTrace?.(created, sat);
+      const [created, sat, spent] = trace.dataset.trace.split(':');
+      return void onTrace?.(Number(created), Number(sat), spent ? Number(spent) : null);
     }
     const t = e.target.closest('[data-tab]');
     const more = e.target.closest('[data-show-all]');
@@ -164,6 +165,7 @@ export function createInspector({
     if (!list.length) html += '<p class="in-muted">' + (past ? 'No outputs spent by this block.' : 'No unspent outputs at this block.') + '</p>';
     else {
       html += '<p class="in-table-note">Dates in UTC. ' + (past ? 'Time held runs from creation to spending.' : 'Unspent ages are measured at the selected block.') + '</p>' +
+        (onTrace ? '<p class="in-trace-hint">Click an output to draw the transaction that made it, with every coin it spent and every coin it made.</p>' : '') +
         '<table class="in-table"><colgroup><col class="in-col-amount"><col class="in-col-date"><col class="in-col-date"><col class="in-col-held"></colgroup><thead><tr><th scope="col">Amount</th><th scope="col">Created</th><th scope="col">Spent / status</th><th scope="col">Held for</th></tr></thead><tbody>';
       shown.forEach((u) => {
         const spent = u.spent != null;
@@ -176,8 +178,8 @@ export function createInspector({
         const big = u.sat >= 1e8;
         const amount = big ? (u.sat / 1e8).toLocaleString('en-US', { maximumFractionDigits: 8 }) : fmtInt(u.sat);
         // Trace opens the transaction that created this output (ui/tx.js).
-        const trace = onTrace ? '<button type="button" class="in-trace" data-trace="' + u.created + ':' + u.sat + '" aria-label="Open the transaction that created this output">Trace</button>' : '';
-        html += '<tr class="in-output-row"><td class="in-amount" title="' + satsText(u.sat) + ' · ' + btcText(u.sat) + '"><span class="in-cell-main">' + amount + '</span><small>' + (big ? 'BTC' : 'sats') + trace + '</small></td>' +
+        const trace = onTrace ? '<button type="button" class="in-trace" data-trace="' + u.created + ':' + u.sat + ':' + (spent ? u.spent : '') + '" aria-label="Open the transaction that created this output">Trace</button>' : '';
+        html += '<tr class="in-output-row' + (onTrace ? ' in-traceable' : '') + '"><td class="in-amount" title="' + satsText(u.sat) + ' · ' + btcText(u.sat) + '"><span class="in-cell-main">' + amount + '</span><small>' + (big ? 'BTC' : 'sats') + trace + '</small></td>' +
           '<td class="in-created">' + dateCell(created, u.created) + '</td>' +
           '<td class="in-spent ' + (spent ? 'later' : 'ok') + '">' + (spent ? dateCell(ended, u.spent) : '<span class="in-cell-main">Unspent</span><small title="No spend through block ' + fmtInt(res.cutoffBlock) + ' · ' + escapeHtml(res.cutoffDate || '') + '">to date</small>') + '</td>' +
           '<td class="in-held" title="' + escapeHtml(heldHint) + '"><span class="in-cell-main">' + escapeHtml(held.label) + '</span><small>' + (spent ? fmtInt(held.blocks) + ' blk' : 'at selection') + '</small></td></tr>';

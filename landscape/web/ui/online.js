@@ -50,15 +50,16 @@ export async function resolveDataUrl({ query = new URLSearchParams(), href, fetc
 
 /**
  * Owner data URL named by /owners/index.json (the online Worker, or serve.mjs --owners), or
- * null when there is none, which hides the Owners view. Never throws.
+ * null when there is none, which hides the Owners view. Never throws. root '/types/' asks for the
+ * type data instead, served the same way.
  */
-export async function ownersUrl(href = globalThis.location?.href, fetchImpl = globalThis.fetch) {
+export async function ownersUrl(href = globalThis.location?.href, fetchImpl = globalThis.fetch, root = '/owners/') {
   try {
-    const r = await fetchImpl(new URL('/owners/index.json', href).href, { cache: 'no-store' });
+    const r = await fetchImpl(new URL(root + 'index.json', href).href, { cache: 'no-store' });
     if (!r.ok) return null;
     const index = await r.json();
     const url = index && index.url;
-    return typeof url === 'string' && url.startsWith('/owners/') ? new URL(url, href).href : null;
+    return typeof url === 'string' && url.startsWith(root) ? new URL(url, href).href : null;
   } catch {
     return null;
   }

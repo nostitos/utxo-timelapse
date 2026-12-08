@@ -72,6 +72,7 @@ a { color: var(--mint); }
   cursor: grab;
   outline: none;
 }
+#view.tx-over { cursor: pointer; }
 #view.dragging { cursor: grabbing; }
 #view.flight { cursor: none; }
 #labels { position: fixed; inset: 0; pointer-events: none; overflow: hidden; z-index: 1; }
@@ -107,6 +108,26 @@ a { color: var(--mint); }
   font: 11px var(--mono);
   white-space: nowrap;
 }
+/* What the ribbon under the pointer carries, and what a click on it opens (ui/tx.js). */
+#labels .tx-tip {
+  position: absolute;
+  left: 0;
+  top: 0;
+  translate: 14px 16px;
+  display: grid;
+  gap: 1px;
+  padding: 5px 9px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: rgba(8, 11, 14, 0.9);
+  color: var(--muted);
+  font: 11.5px/1.45 var(--mono);
+  white-space: nowrap;
+}
+#labels .tx-tip.tx-tip-left { translate: calc(-100% - 14px) 16px; }
+#labels .tx-tip b { color: #fff; font-weight: 600; }
+#labels .tx-tip .tx-tip-act { color: var(--mint); }
+#labels .tx-tip .tx-tip-mark { color: #ffb020; }
 #overlay { position: fixed; top: var(--gap); left: 50%; transform: translateX(-50%); z-index: 6; pointer-events: none; }
 #overlay > * { pointer-events: auto; }
 
@@ -595,6 +616,7 @@ body.plane #legend { display: none; }
 }
 .pl-col h3 { margin: 0 0 8px; font: 500 10px var(--mono); letter-spacing: 0.12em; text-transform: uppercase; color: var(--mint); }
 .pl-col h3 span { display: block; margin-top: 2px; font-weight: 400; letter-spacing: 0; text-transform: none; color: var(--dim); }
+#owners h3:not(:first-child) { margin-top: 16px; }
 .pl-item { width: 100%; display: grid; grid-template-columns: 70px 1fr auto; gap: 10px; align-items: baseline; padding: 6px 8px; border: 0; border-radius: 5px; background: transparent; text-align: left; }
 .pl-item:hover:not(:disabled) { background: rgba(168, 214, 179, 0.1); }
 .pl-item:disabled { opacity: 0.4; cursor: default; }
@@ -1161,21 +1183,43 @@ kbd {
 .tx-key { display: inline-block; width: 14px; height: 3px; margin: 0 6px 3px 0; vertical-align: middle; border-radius: 2px; box-shadow: 0 0 0 1px #000; }
 .tx-key-in { background: #ff3b3b; }
 .tx-key-out { background: #33e07a; }
+.tx-key-hollow { height: 5px; border: 1px solid #33e07a; box-shadow: none; }
+.tx-key-rest { height: 0; border-top: 2px dashed #b0b0bc; border-radius: 0; box-shadow: none; }
+/* The key to the ribbons' colours, above the card's notes. */
+.tx-legend { display: flex; flex-wrap: wrap; gap: 2px 14px; margin: 10px 0 2px; color: var(--muted); font: 11.5px/1.5 var(--body); }
 .tx-table { margin-bottom: 4px; }
 .tx-col-amount { width: 44%; }
 .tx-col-hop { width: 64px; }
 .tx-table :is(th, td):last-child { text-align: right; }
-.tx-table tr.tx-marked td { background: rgba(255, 61, 242, 0.14); }
+.tx-key-mark { background: #ffb020; }
+.tx-table tr.tx-marked td { background: rgba(255, 176, 32, 0.2); }
+.tx-table .tx-mark-tag { display: block; margin-top: 2px; color: #ffb020; font: 10.5px/1.4 var(--body); }
 .tx-table tr.tx-hot td { background: rgba(255, 255, 255, 0.1); }
 .tx-table .tx-unspent { color: var(--mint); }
 .tx-hop { border: 1px solid var(--line); border-radius: 4px; background: none; color: var(--mint); font: 11.5px/1.3 var(--mono); padding: 3px 7px; min-height: 26px; cursor: pointer; white-space: nowrap; }
 /* The inspector's Trace sits beside an output's unit, so the row keeps its two lines. */
-.in-trace { margin-left: 6px; padding: 0 5px; border: 1px solid var(--line); border-radius: 3px; background: none; color: var(--mint); font: 10.5px/1.3 var(--mono); cursor: pointer; }
+.in-trace { margin-left: 6px; padding: 0 5px; border: 1px solid var(--mint); border-radius: 3px; background: rgba(168, 214, 179, 0.14); color: var(--mint); font: 10.5px/1.3 var(--mono); cursor: pointer; }
+.in-trace-hint { margin: 0 0 10px; color: var(--mint); font: 12px/1.5 var(--body); }
+.in-traceable { cursor: pointer; }
+.in-traceable:hover td { background: rgba(168, 214, 179, 0.08); }
 .tx-hop:hover, .in-trace:hover { border-color: var(--mint); background: rgba(168, 214, 179, 0.08); }
 .tx-all summary { min-height: 30px; }
 .tx-choices { display: grid; gap: 6px; }
 .tx-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
-.tx-following { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: var(--ink); }
+.tx-acts { display: grid; grid-template-columns: 1fr 1fr 1.35fr; gap: 6px; margin-top: 12px; }
+.tx-acts + .tx-acts { grid-template-columns: 1fr 1fr; margin-top: 6px; }
+.tx-act { display: flex; align-items: center; justify-content: center; gap: 6px; min-height: 36px; padding: 0 8px; border: 1px solid #5d776f; border-radius: 6px; background: rgba(168, 214, 179, 0.12); color: var(--mint); font: 500 12.5px/1.2 var(--body); white-space: nowrap; cursor: pointer; }
+.tx-act svg { flex: none; width: 15px; height: 15px; }
+.tx-act:hover:not(:disabled) { border-color: var(--mint); background: rgba(168, 214, 179, 0.22); }
+.tx-act:disabled { opacity: 0.38; cursor: default; }
+.tx-act.tx-stop { border-color: #ff6b6b; background: rgba(255, 59, 59, 0.22); color: #ffc9c9; }
+.tx-act.tx-stop:hover { border-color: #ff9a9a; background: rgba(255, 59, 59, 0.34); }
+/* The line under the buttons keeps its height, so nothing below moves when it speaks. */
+.tx-status-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 6px; }
+.tx-status { min-height: 18px; margin: 0; color: var(--ink); }
+.tx-toggle { flex: none; min-height: 30px; font-weight: 400; }
+.tx-toggle[aria-pressed="true"], .tx-toggle[aria-pressed="true"]:hover:not(:disabled) { border-color: var(--mint); background: var(--mint); color: #08110d; }
+@media (max-width: 700px) { .tx-act { min-height: 44px; } }
 .tx-table .tx-owner { display: block; margin-top: 2px; color: var(--muted); font: 10.5px/1.4 var(--body); }
 #inspector .tx-owners { margin-top: 12px; }
 #inspector .tx-owners dd { display: flex; align-items: center; gap: 8px; }

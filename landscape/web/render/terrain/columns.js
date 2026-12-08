@@ -2,8 +2,8 @@
 // an oval cylinder that fills the cell (geo.columnShape 'oval'), or a round cylinder as wide as
 // the cell's 64 blocks ('cylinder', leaving the ground visible between amount rows), or a
 // box. index.js decides the disc that gets columns (cells at least geo.columnPixels wide on
-// screen, around the camera, or moved ahead of it in plane mode); the heightfield hides
-// itself inside the disc and draws the rest.
+// screen, around the camera, or moved ahead of it in plane mode; wherever level 0 is drawn while
+// only lit owners have height); the heightfield hides itself inside the disc and draws the rest.
 //
 // A compute pass scans the resident L0 tiles in range, appends occupied cells with an atomic
 // counter and writes the indirect draw arguments; the vertex stage reads heights live from
@@ -33,7 +33,7 @@ import {
   varying, normalView, transformNormalToView, dFdx, dFdy, fwidth, vec2, dot, clamp, sqrt, cameraPosition,
 } from 'three/tsl';
 import { tileInfo, SLOT, SLOT_CELLS } from '../../data/grid.js';
-import { TerrainNodeMaterial, OWNER_LIFT } from './heightfield.js';
+import { TerrainNodeMaterial, OWNER_LIFT, OWNER_MIN_PX, ownerShade } from './heightfield.js';
 
 export const MAX_COLUMN_TILES = 512;
 export const COLUMN_SHAPES = Object.freeze(['cylinder', 'oval', 'box']);
@@ -64,6 +64,8 @@ export const HEAT_TOP = 0.25;
 export const HEAT_SIDE = 0.3;
 const COL_W = 0.064;
 const ROW_D = 0.1;
+/** Owner layer: widest a column grows to stay OWNER_MIN_PX wide on screen, in cells (geo.columnWidth's limit). */
+export const OWNER_MAX_CELLS = 4;
 /**
  * A card is as wide as its cell's column seen from the camera, times this: cards side by side in
  * a row only touched when seen straight along the rows, and the ground showed through the crack
@@ -195,7 +197,7 @@ export function adaptCells(cap, asked, requested, needed, budget) {
   return cap;
 }
 
-export function createColumns({ renderer, atlas, shading, grid, maxBudget = 8000000 }) {
+export function createColumns({ renderer, atlas, shading, grid, maxBudget = 8000000, view = null }) {
   const U = shading.uniforms;
   const budgetCap = Math.max(1, maxBudget | 0);
   // shortcut: cards hold at most 4M cells (32 MB); they are frustum-limited, so a view needs far fewer.
@@ -359,10 +361,19 @@ export function createColumns({ renderer, atlas, shading, grid, maxBudget = 8000
     // Footprint (world units): an oval or a box filling the cell, or a round cylinder as wide as
     // the cell (its narrower side, 64 blocks); geo.columnGap (0 by default) trims a margin and
     // geo.columnWidth (1) widens it past the cell.
-    // shortcut: hover and picking still hit the cell footprint, not a widened column; widen intersect() if wide columns become a common view.
+    // shortcut: outside the sparse owner view (index.js heightAt), hover and picking hit the smooth surface, not a column widened by geo.columnWidth; give every view heightAt's column branch if wide columns become common there.
     const w = float(1).sub(uGap).mul(uWidth);
     const sx = w.mul(COL_W);
     const sz = shape === 'cylinder' ? sx : w.mul(ROW_D);
+    // Owner layer: a column or card is at least OWNER_MIN_PX wide on screen, as a lit cell of the
+    // heightfield is. With Flatten or Hide the rest the lit owners' columns stand far out,
+    // where a cell is a pixel or two wide. view = {eye, pxPerUnit, perspective} (index.js).
+    const widen = atlas.ownersOn && view;
+    const grow = (col, row) => {
+      const c = vec3(col.add(0.5).mul(COL_W), 0, row.add(0.5).mul(ROW_D));
+      const dist = mix(float(1), length(c.sub(view.eye)), view.perspective);
+      return clamp(dist.mul(OWNER_MIN_PX).div(view.pxPerUnit.mul(sx)), 1, max(float(1), float(OWNER_MAX_CELLS * COL_W).div(sx)));
+    };
     // A card's half-width across the view and half-depth along it (t: unit (x, z) toward the
     // camera): the extent of the column's footprint, an ellipse or a box, in those directions.
     const cardHalf = (t) => {
@@ -379,6 +390,7 @@ export function createColumns({ renderer, atlas, shading, grid, maxBudget = 8000
       const row = r.y.mod(uint(4096));
       const h = shading.heightOf(v.x, float(row));
       const p = positionGeometry;
+      const g = widen ? grow(float(col), float(row)).toVar() : float(1);
       if (billboard) {
         // Turned about the column's axis to face the camera (in the shadow pass, the light).
         const cxW = float(col).add(0.5).mul(COL_W);
@@ -386,13 +398,13 @@ export function createColumns({ renderer, atlas, shading, grid, maxBudget = 8000
         const d = vec2(cameraPosition.x.sub(cxW), cameraPosition.z.sub(czW));
         const t = d.div(max(length(d), 1e-4));
         const half = cardHalf(t);
-        const a = p.x.sub(0.5).mul(half.x.mul(2));
-        const b = p.z.sub(0.5).mul(half.y.mul(2));
+        const a = p.x.sub(0.5).mul(half.x.mul(2)).mul(g);
+        const b = p.z.sub(0.5).mul(half.y.mul(2)).mul(g);
         return vec3(cxW.add(t.y.mul(a)).add(t.x.mul(b)), p.y.mul(h), czW.sub(t.x.mul(a)).add(t.y.mul(b)));
       }
-      const x0 = float(col).add(0.5).mul(COL_W).sub(sx.mul(0.5));
-      const z0 = float(row).add(0.5).mul(ROW_D).sub(sz.mul(0.5));
-      return vec3(x0.add(p.x.mul(sx)), p.y.mul(h), z0.add(p.z.mul(sz)));
+      const x0 = float(col).add(0.5).mul(COL_W).sub(sx.mul(g).mul(0.5));
+      const z0 = float(row).add(0.5).mul(ROW_D).sub(sz.mul(g).mul(0.5));
+      return vec3(x0.add(p.x.mul(sx).mul(g)), p.y.mul(h), z0.add(p.z.mul(sz).mul(g)));
     })();
     const fRaw = varying(raw, 'vColRaw');
     fRaw.setInterpolation('flat');
@@ -400,6 +412,8 @@ export function createColumns({ renderer, atlas, shading, grid, maxBudget = 8000
     fRow.setInterpolation('flat');
     const fCol = varying(float(ref.y.div(uint(4096))), 'vColCol');
     fCol.setInterpolation('flat');
+    const fGrow = widen ? varying(grow(float(ref.y.div(uint(4096))), float(ref.y.mod(uint(4096)))), 'vColGrow') : float(1);
+    if (widen) fGrow.setInterpolation('flat');
     // One palette colour per column, looked up per vertex instead of per pixel.
     const colV = varying(shading.cellColor(raw.w, float(ref.y.mod(uint(4096)))), 'vColColor');
     colV.setInterpolation('flat');
@@ -442,8 +456,10 @@ export function createColumns({ renderer, atlas, shading, grid, maxBudget = 8000
       const oc = shading.ownerColor(code);
       col = select(held, oc.mul(float(1).sub(groove.mul(0.5))), col.mul(U.ownersDim));
       rimK = select(held, float(1), U.ownersDim);
+      m.specularDimNode = rimK;
       lift = select(held, oc.mul(OWNER_LIFT), vec3(0, 0, 0));
     }
+    let sideN = normalize(facet); // world normal of a side face (the lift's edge fade)
     if (style !== 'prism') {
       // Round shading on flat rectangles: the normal turns across the column as on a cylinder
       // seen from the camera (u = -1 at its left edge, 0 in the middle, 1 at its right edge).
@@ -452,9 +468,10 @@ export function createColumns({ renderer, atlas, shading, grid, maxBudget = 8000
       const d = vec2(cameraPosition.x.sub(cx), cameraPosition.z.sub(cz));
       const t = d.div(max(length(d), 1e-4));
       const r = vec2(t.y, t.x.negate());
-      const u = clamp(dot(vec2(wp.x.sub(cx), wp.z.sub(cz)), r).div(billboard ? cardHalf(t).x : sx.mul(0.5)), -1, 1);
+      const u = clamp(dot(vec2(wp.x.sub(cx), wp.z.sub(cz)), r).div((billboard ? cardHalf(t).x : sx.mul(0.5)).mul(fGrow)), -1, 1);
       const s = sqrt(max(float(1).sub(u.mul(u)), 0));
       const round3 = normalize(vec3(r.x.mul(u).add(t.x.mul(s)), 0, r.y.mul(u).add(t.y.mul(s))));
+      sideN = round3;
       m.normalNode = select(side.greaterThan(0.5), transformNormalToView(round3), normalView);
     } else if (shape !== 'box') {
       // Smooth sides: the gradient of the (elliptic) cross-section at this point; the cap keeps
@@ -462,15 +479,24 @@ export function createColumns({ renderer, atlas, shading, grid, maxBudget = 8000
       const cx = round(fCol).add(0.5).mul(COL_W);
       const cz = round(fRow).add(0.5).mul(ROW_D);
       const radial = normalize(vec3(wp.x.sub(cx).div(sx.mul(sx)), 0, wp.z.sub(cz).div(sz.mul(sz))));
+      sideN = radial;
       m.normalNode = select(side.greaterThan(0.5), transformNormalToView(radial), normalView);
     }
     const below = max(hV.sub(wp.y), 0);
+    let ownShade = null;
+    if (lift) {
+      const toCam = normalize(vec2(cameraPosition.x.sub(wp.x), cameraPosition.z.sub(wp.z)));
+      const facing = abs(dot(vec2(sideN.x, sideN.z), toCam));
+      const rise = clamp(float(1).sub(below.div(max(hV, 1e-4))), 0, 1);
+      ownShade = ownerShade(rise, facing, side); // heightfield.js: dark foot, round side
+      lift = lift.mul(ownShade);
+    }
     const top = float(1).sub(smoothstep(0, max(hV.mul(HEAT_TOP), 1e-4), below));
     const heatShape = mix(float(1), mix(float(HEAT_SIDE), float(1), top), side);
     const heat = shading.heatEmissive(fRaw.y, fRaw.z, wp.x).mul(heatShape);
     const glow = shading.edgeGlow(wp.x);
     m.colorNode = vec4(col.mul(U.albedo), 1);
-    let emissive = col.mul(U.emissive).add(col.mul(glow)).add(heat).add(rimK ? shading.rimTerm(normalView).mul(rimK) : shading.rimTerm(normalView));
+    let emissive = (ownShade ? col.mul(U.emissive).mul(ownShade) : col.mul(U.emissive)).add(col.mul(glow)).add(heat).add(rimK ? shading.rimTerm(normalView).mul(rimK) : shading.rimTerm(normalView));
     if (lift) emissive = emissive.add(lift);
     m.emissiveNode = emissive;
     m.roughnessNode = U.roughness;

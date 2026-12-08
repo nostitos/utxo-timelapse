@@ -1,0 +1,1 @@
+{"txid":"fdbb3d61a4c4d3be0c7e6d1ea89a7568728dbeed08a35a354103def973b3c553","height":974300,"coinbase":false,"inputs":[{"txid":"1f213a520a05427175114967b52ff224b802b1ed3376c6a0da8531db8e9bfc27","vout":1,"satoshi":2273764,"height":974297}],"outputs":[{"vout":0,"satoshi":2272236,"spent":{"txid":"5cbba069566e29210f5f45b381f40a991b1e266fdd7840870e4c84d7c40b95d0","height":974302}}]}
