@@ -21,7 +21,7 @@
   --sar: env(safe-area-inset-right, 0px);
   --sab: env(safe-area-inset-bottom, 0px);
   --sal: env(safe-area-inset-left, 0px);
-  --tl-h: calc(58px + var(--sab));
+  --tl-h: calc(76px + var(--sab));
   --full-h: 100vh;
   --gap: 16px;
   --hud-w: 300px;
@@ -93,6 +93,20 @@ a { color: var(--mint); }
 #labels.lbl-on-light .lbl { color: rgba(22, 26, 34, 0.88); text-shadow: 0 1px 2px rgba(255, 255, 255, 0.9); }
 #labels.lbl-on-light .lbl-minor { color: rgba(22, 26, 34, 0.56); }
 #labels.lbl-on-light .lbl-tip { color: var(--ink); text-shadow: none; }
+/* A transaction's line of inputs of unknown age names itself at its open end (ui/tx.js). */
+#labels .tx-stub-tag {
+  position: absolute;
+  left: 0;
+  top: 0;
+  translate: calc(-100% - 8px) -50%;
+  padding: 1px 6px;
+  border: 1px dashed rgba(176, 176, 188, 0.6);
+  border-radius: 4px;
+  background: rgba(8, 11, 14, 0.78);
+  color: var(--muted);
+  font: 11px var(--mono);
+  white-space: nowrap;
+}
 #overlay { position: fixed; top: var(--gap); left: 50%; transform: translateX(-50%); z-index: 6; pointer-events: none; }
 #overlay > * { pointer-events: auto; }
 
@@ -496,20 +510,25 @@ body.plane #legend { display: none; }
 }
 
 /* ---- timeline (bottom) ---------------------------------------------------------------- */
+/* Two rows: the scrubber across the whole width, then playback, the block and date and Follow
+   at the left and the tools at the right. */
 #timeline {
   position: fixed;
   left: 0;
   right: 0;
   bottom: 0;
   height: var(--tl-h);
-  display: flex;
+  display: grid;
+  grid-template-columns: auto auto auto auto minmax(0, 1fr) auto auto auto;
+  grid-template-rows: 24px 40px;
+  grid-template-areas: 'track track track track track track track track' 'transport speed where follow . tools share sys';
   align-items: center;
-  gap: 14px;
-  padding: 0 calc(var(--gap) + var(--sar)) var(--sab) calc(var(--gap) + var(--sal));
+  gap: 2px 12px;
+  padding: 5px calc(var(--gap) + var(--sar)) calc(5px + var(--sab)) calc(var(--gap) + var(--sal));
   border-width: 1px 0 0;
   z-index: 8;
 }
-.tl-transport { display: flex; align-items: center; gap: 2px; }
+.tl-transport { grid-area: transport; display: flex; align-items: center; gap: 2px; }
 .tl-btn { width: 34px; height: 34px; display: grid; place-items: center; border: 0; border-radius: 6px; background: transparent; color: var(--ink); }
 .tl-btn svg { width: 15px; height: 15px; fill: currentColor; }
 .tl-btn:hover { background: rgba(255, 255, 255, 0.07); }
@@ -518,6 +537,7 @@ body.plane #legend { display: none; }
 .tl-play.on { background: var(--amber); color: #241a08; }
 .tl-play.on:hover { background: #f5d39c; }
 .tl-speed {
+  grid-area: speed;
   flex: none;
   height: 34px;
   padding: 0 26px 0 11px;
@@ -532,10 +552,10 @@ body.plane #legend { display: none; }
 }
 .tl-speed:hover, .tl-speed:focus-visible { border-color: var(--mint); outline: none; }
 .tl-speed option { background: #10171a; color: var(--ink); }
-.tl-track { position: relative; flex: 1; min-width: 160px; height: 34px; display: flex; align-items: center; }
+.tl-track { grid-area: track; position: relative; flex: 1; min-width: 0; height: 24px; display: flex; align-items: center; }
 .tl-marks { position: absolute; left: 7px; right: 7px; top: 50%; height: 0; pointer-events: none; }
-.tl-mark { position: absolute; top: -10px; width: 2px; height: 20px; margin-left: -1px; border-radius: 1px; background: var(--amber); opacity: 0.75; }
-.tl-scrub { --fill: 0%; width: 100%; height: 34px; margin: 0; background: transparent; cursor: pointer; -webkit-appearance: none; appearance: none; }
+.tl-mark { position: absolute; top: -8px; width: 2px; height: 16px; margin-left: -1px; border-radius: 1px; background: var(--amber); opacity: 0.75; }
+.tl-scrub { --fill: 0%; width: 100%; height: 24px; margin: 0; background: transparent; cursor: pointer; -webkit-appearance: none; appearance: none; }
 .tl-scrub::-webkit-slider-runnable-track { height: 4px; border-radius: 2px; background: linear-gradient(90deg, var(--mint) var(--fill), #2a3537 var(--fill)); }
 .tl-scrub::-webkit-slider-thumb { -webkit-appearance: none; width: 14px; height: 14px; margin-top: -5px; border-radius: 50%; background: var(--ink); box-shadow: 0 0 0 4px rgba(168, 214, 179, 0.25); }
 .tl-scrub::-moz-range-track { height: 4px; border-radius: 2px; background: #2a3537; }
@@ -545,17 +565,22 @@ body.plane #legend { display: none; }
 .tl-field:focus-within { border-color: var(--mint); }
 .tl-field span { font: 10px var(--mono); letter-spacing: 0.1em; text-transform: uppercase; color: var(--dim); }
 .tl-field input { border: 0; outline: none; background: transparent; font: 13px var(--mono); font-variant-numeric: tabular-nums; color: var(--ink); }
-.tl-where { gap: 5px; }
+.tl-where { grid-area: where; gap: 5px; }
 .tl-where .tl-sep { font: 13px var(--mono); letter-spacing: 0; color: var(--dim); }
 .tl-block { width: 6.6ch; -moz-appearance: textfield; }
 .tl-block::-webkit-inner-spin-button, .tl-block::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
 .tl-date { width: 16.4ch; }
-.tl-tools { display: flex; gap: 6px; }
-.tl-text { height: 34px; padding: 0 12px; border: 1px solid var(--line); border-radius: 6px; background: transparent; font: 12px var(--body); color: var(--ink); }
+.tl-follow { grid-area: follow; }
+.tl-tools { grid-area: tools; display: flex; gap: 6px; }
+.tl-sys { grid-area: sys; display: flex; align-items: center; gap: 2px; }
+.tl-text { height: 34px; display: inline-flex; align-items: center; justify-content: center; gap: 7px; padding: 0 12px 0 10px; border: 1px solid var(--line); border-radius: 6px; background: transparent; font: 12px var(--body); color: var(--ink); white-space: nowrap; }
+.tl-text svg { flex: none; width: 15px; height: 15px; fill: currentColor; }
 .tl-text:hover { border-color: var(--mint); color: var(--mint); }
 .tl-text.on { border-color: var(--mint); background: rgba(168, 214, 179, 0.16); color: var(--mint); }
-.tl-text svg { display: none; }
 .tl-round { width: 34px; padding: 0; border-radius: 50%; font-family: var(--mono); }
+.tl-icon svg { width: 17px; height: 17px; }
+.tl-icon:hover { color: var(--mint); }
+.tl-icon.on { background: rgba(168, 214, 179, 0.16); color: var(--mint); }
 
 /* ---- places popover -------------------------------------------------------------------- */
 #places {
@@ -622,7 +647,7 @@ body.plane #legend { display: none; }
 #inspector .in-owners dt { color: var(--ink); }
 #inspector .in-owners dd { margin: 0; font: 11.5px var(--mono); color: var(--muted); text-align: right; }
 
-/* ---- Fun popover (crafts and Stack sats) and the Stack sats end card ---------------------- */
+/* ---- Fly popover (crafts, Stack sats and the camera) and the Stack sats end card ---------------------- */
 #fun {
   position: fixed;
   right: var(--gap);
@@ -734,6 +759,7 @@ body.plane #legend { display: none; }
 .help-grid dl { margin: 0; }
 .help-grid dl div { display: grid; grid-template-columns: 160px 1fr; gap: 12px; align-items: center; padding: 5px 0; border-bottom: 1px solid rgba(44, 57, 59, 0.6); }
 .help-grid dd { margin: 0; font-size: 12.5px; color: #c7cfcc; }
+.help-release { margin: 0; font: 10.5px var(--mono); color: var(--dim); }
 kbd {
   display: inline-block;
   min-width: 20px;
@@ -828,36 +854,29 @@ kbd {
 }
 @media (max-width: 1280px) {
   :root { --legend-w: 300px; --mm-w: 260px; --insp-w: 380px; }
-  .tl-where .tl-sep, .tl-where .tl-date, .tl-where .tl-utc { display: none; }
   body.panel-open #legend, body.inspector-open #legend { display: none; }
+}
+/* The button row with labels needs 1,130 px with the date and 980 px without it; the HUD keeps
+   the date. */
+@media (max-width: 1139px) {
+  .tl-where .tl-sep, .tl-where .tl-date, .tl-where .tl-utc { display: none; }
 }
 @media (max-width: 980px) {
   #legend { display: none; }
   .tl-transport .tl-btn:first-child, .tl-transport .tl-btn:last-child { display: none; }
-}
-/* Just wider, the 1,008-block steps return: tighter gaps keep the tool buttons inside. */
-@media (min-width: 981px) and (max-width: 999px) {
-  #timeline { gap: 11px; }
 }
 @media (max-height: 760px) {
   #minimap { display: none; }
 }
 
 /* ---- tablets in portrait ------------------------------------------------------------------ */
-/* Icon-only tool buttons and tighter gaps. The labelled tool buttons need 940 px. */
+/* Icon-only buttons and tighter gaps. The labelled buttons need 940 px. */
 @media (min-width: 701px) and (max-width: 939px) and (min-height: 501px) {
-  #timeline { gap: 10px; }
+  #timeline { column-gap: 10px; }
   .tl-tools { gap: 4px; }
-  .tl-track { min-width: 120px; }
-  .tl-tools .tl-text:not(.tl-round) { width: 34px; padding: 0; display: grid; place-items: center; }
-  .tl-text svg { display: block; width: 16px; height: 16px; fill: currentColor; }
+  .tl-text:not(.tl-round) { width: 34px; padding: 0; }
+  .tl-text svg { width: 16px; height: 16px; }
   .tl-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-}
-/* The narrower of those windows (701-800 px) with Follow, Fly and Fun: tighter gaps keep the row
-   inside. */
-@media (min-width: 701px) and (max-width: 800px) and (min-height: 501px) {
-  #timeline { gap: 8px; }
-  .tl-tools { gap: 2px; }
 }
 
 /* ---- phones -------------------------------------------------------------------------------- */
@@ -920,7 +939,8 @@ kbd {
   /* The details wrap inside the compact card instead of widening it. */
   #hud .hud-stats, #hud .hud-foot, #hud .hud-status { contain: inline-size; }
 
-  #timeline { gap: 10px; padding: 0 calc(10px + var(--sar)) var(--sab) calc(10px + var(--sal)); }
+  /* Landscape phones keep one row; portrait phones below set two. */
+  #timeline { display: flex; gap: 10px; padding: 0 calc(10px + var(--sar)) var(--sab) calc(10px + var(--sal)); }
   #timeline button { -webkit-tap-highlight-color: transparent; }
   .tl-btn { width: 40px; height: 40px; }
   .tl-btn:active, .tl-text:active { background: rgba(255, 255, 255, 0.1); }
@@ -935,6 +955,7 @@ kbd {
   .tl-scrub::-webkit-slider-thumb { width: 22px; height: 22px; margin-top: -9px; }
   .tl-scrub::-moz-range-thumb { width: 22px; height: 22px; }
   .tl-tools { gap: 6px; }
+  .tl-sys { gap: 6px; }
   .tl-text { height: 40px; }
   .tl-round { width: 40px; }
 
@@ -983,30 +1004,30 @@ kbd {
   .loading-card h1 { margin: 20px 0 18px; font-size: 38px; }
 }
 
-/* Narrow screens: Places and Settings show icons. */
-@media (max-width: 700px) {
-  .tl-tools .tl-text:not(.tl-round) { width: 40px; padding: 0; display: grid; place-items: center; }
-  .tl-text svg { display: block; width: 18px; height: 18px; fill: currentColor; }
+/* Phones: icons only. */
+@media (max-width: 700px), (max-height: 500px) and (max-width: 1023px) {
+  .tl-text:not(.tl-round) { width: 40px; padding: 0; }
+  .tl-text svg, .tl-icon svg { width: 18px; height: 18px; }
   .tl-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 }
 
-/* Portrait phones: a two-row timeline (scrubber, then the buttons) and bottom sheets above it.
-   The button row (steps, play, speed, Follow, Sound, Places, Settings, Help) needs 428 px. */
+/* Portrait phones: a two-row timeline (the scrubber with Follow and Share at its tip end, then
+   the buttons) and bottom sheets above it. The button row (steps, play, speed, Places, Owners,
+   Sound, Settings, Help) needs 452 px with the single-block steps and 368 px without. */
 @media (max-width: 700px) and (min-height: 501px) {
   :root { --tl-h: calc(100px + var(--sab)); --sheet-h: calc(var(--full-h) * 0.58); --insp-h: calc(var(--full-h) * 0.45); }
   #timeline {
     display: grid;
-    grid-template-columns: auto auto minmax(0, 1fr) auto;
+    grid-template-columns: auto auto minmax(0, 1fr) auto auto 40px 40px;
     grid-template-rows: 40px 44px;
-    grid-template-areas: 'track track track track' 'transport speed . tools';
+    grid-template-areas: 'track track track track track follow share' 'transport speed . tools sys sys sys';
     align-content: start;
     gap: 4px;
     padding-top: 4px;
   }
-  .tl-transport { grid-area: transport; }
-  .tl-speed { grid-area: speed; }
-  .tl-track { grid-area: track; min-width: 0; }
-  .tl-tools { grid-area: tools; gap: 4px; }
+  .tl-track { min-width: 0; }
+  .tl-tools, .tl-sys { gap: 4px; }
+  .tl-sys { justify-self: end; }
 
   #panel, #inspector {
     top: auto;
@@ -1033,14 +1054,19 @@ kbd {
   .help-grid { columns: 1; }
   .help-grid dl div { grid-template-columns: 128px 1fr; gap: 10px; }
 }
-/* Phones narrower than the 428 px button row (320 to 414 px): the scrubber replaces the
+/* Phones narrower than the 452 px button row (320 to 430 px): the scrubber replaces the
    single-block steps. */
-@media (max-width: 427px) {
+@media (max-width: 451px) {
   .tl-transport [data-act='back'], .tl-transport [data-act='fwd'] { display: none; }
+}
+/* Under the 368 px row (320 to 375 px): a narrower speed menu and tighter gaps. */
+@media (max-width: 379px) {
+  #timeline { column-gap: 2px; }
+  .tl-speed { min-width: 52px; padding: 0 20px 0 8px; background-position: right 7px center; }
 }
 /* The narrowest phones (320 px): the tool buttons take the desktop size. */
 @media (max-width: 343px) {
-  .tl-tools .tl-text:not(.tl-round), .tl-tools .tl-round { width: 34px; }
+  .tl-text:not(.tl-share), .tl-sys .tl-btn { width: 34px; }
 }
 @keyframes sheetup { from { opacity: 0; transform: translateY(24px); } }
 
@@ -1071,7 +1097,7 @@ kbd {
 .in-head-actions { display: flex; flex-direction: column-reverse; align-items: flex-end; gap: 7px; flex-shrink: 0; }
 .in-share { display: inline-flex; align-items: center; gap: 5px; border: 0; background: none; color: var(--mint); padding: 4px 0; font: 12px var(--body); cursor: pointer; white-space: nowrap; }
 .in-share svg { width: 16px; height: 16px; }
-.tl-share { color: var(--mint); border-color: #587260; }
+.tl-share { grid-area: share; color: var(--mint); border-color: #587260; }
 #share { width: min(540px, calc(100vw - 32px)); max-height: calc(100dvh - 32px); margin: auto; padding: 24px; overflow: auto; border: 1px solid #3c4f4c; border-radius: 12px; background: #0d1418; color: var(--ink); box-shadow: 0 24px 90px #0009; }
 #share::backdrop { background: #040809ba; backdrop-filter: blur(5px); }
 #share [hidden] { display: none !important; }
@@ -1111,8 +1137,7 @@ kbd {
   .tl-share svg { display: block; width: 18px; height: 18px; }
 }
 @media (max-width: 700px) and (min-height: 501px) {
-  #timeline { grid-template-areas: 'track track track share' 'transport speed . tools'; }
-  .tl-share { grid-area: share; justify-self: end; }
+  .tl-share { justify-self: end; }
 }
 @media (max-width: 480px) {
   #share { width: calc(100vw - 20px); max-height: calc(100dvh - 20px); padding: 18px; }
@@ -1128,4 +1153,35 @@ kbd {
 @media (max-width: 480px) {
   #share .icon-btn { width: 44px; height: 44px; }
   .share-destinations a, .share-destinations button { min-height: 44px; }
+}
+
+/* Transaction view (ui/tx.js): its card shares the inspector's panel and classes. */
+#inspector .tx-head-actions { display: flex; gap: 4px; flex-shrink: 0; }
+#inspector .tx-id { font: 11px/1.5 var(--mono); overflow-wrap: anywhere; }
+.tx-key { display: inline-block; width: 14px; height: 3px; margin: 0 6px 3px 0; vertical-align: middle; border-radius: 2px; box-shadow: 0 0 0 1px #000; }
+.tx-key-in { background: #ff3b3b; }
+.tx-key-out { background: #33e07a; }
+.tx-table { margin-bottom: 4px; }
+.tx-col-amount { width: 44%; }
+.tx-col-hop { width: 64px; }
+.tx-table :is(th, td):last-child { text-align: right; }
+.tx-table tr.tx-marked td { background: rgba(255, 61, 242, 0.14); }
+.tx-table tr.tx-hot td { background: rgba(255, 255, 255, 0.1); }
+.tx-table .tx-unspent { color: var(--mint); }
+.tx-hop { border: 1px solid var(--line); border-radius: 4px; background: none; color: var(--mint); font: 11.5px/1.3 var(--mono); padding: 3px 7px; min-height: 26px; cursor: pointer; white-space: nowrap; }
+/* The inspector's Trace sits beside an output's unit, so the row keeps its two lines. */
+.in-trace { margin-left: 6px; padding: 0 5px; border: 1px solid var(--line); border-radius: 3px; background: none; color: var(--mint); font: 10.5px/1.3 var(--mono); cursor: pointer; }
+.tx-hop:hover, .in-trace:hover { border-color: var(--mint); background: rgba(168, 214, 179, 0.08); }
+.tx-all summary { min-height: 30px; }
+.tx-choices { display: grid; gap: 6px; }
+.tx-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
+.tx-following { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: var(--ink); }
+.tx-table .tx-owner { display: block; margin-top: 2px; color: var(--muted); font: 10.5px/1.4 var(--body); }
+#inspector .tx-owners { margin-top: 12px; }
+#inspector .tx-owners dd { display: flex; align-items: center; gap: 8px; }
+.tx-choices .tx-hop { text-align: left; min-height: 34px; }
+#inspector .in-links a + a { margin-top: 8px; }
+@media (max-width: 700px) {
+  .tx-hop { min-height: 36px; padding: 6px 9px; }
+  .in-trace { display: inline-block; margin-top: 2px; padding: 6px 9px; }
 }

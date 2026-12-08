@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Verify an uploaded landscape dataset in R2 against the local copy.
 
-Every local dataset file (manifest.json, rows.bin, blocktimes.bin, chunks.json, chunks/*.bin,
-snapshots/*.bin) must exist under the prefix with the same size, a single-part ETag and that
-ETag equal to the local MD5; nothing else may exist under the prefix. The local copy is first
-checked against its own manifest and chunk table. Exits 1 on any difference.
+Every local dataset file must exist in R2 with the same size, a single-part ETag and that ETag
+equal to the local MD5: chunks/*.bin and snapshots/*.bin at landscape/blobs/<sha256> (shared by
+all datasets), manifest.json, rows.bin, blocktimes.bin, blocktimes-delta.bin (when the dataset has
+it) and chunks.json under the prefix, where nothing else may exist. The local copy is first checked
+against its own manifest and chunk table. Exits 1 on any difference.
 
   python scripts/landscape_r2_verify.py "/Volumes/4T Data/buv_render/landscape_972052" \
     --prefix landscape/d972052-20261018 [--no-manifest]
@@ -16,7 +17,6 @@ Needs boto3 (python3 -m venv /tmp/landscape_r2_venv && /tmp/landscape_r2_venv/bi
 from __future__ import annotations
 
 import argparse
-import configparser
 import hashlib
 import json
 import sys
@@ -27,7 +27,10 @@ from pathlib import Path
 import boto3
 from botocore.config import Config
 
-ENDPOINT = "https://f147815debbc98aca5b60c0caeeb29e6.r2.cloudflarestorage.com"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from r2_config import ENDPOINT, load_credentials
+
+BLOBS = "landscape/blobs/"
 
 
 def args() -> argparse.Namespace:
@@ -46,6 +49,8 @@ def local_files(root: Path, include_manifest: bool) -> dict[str, Path]:
     manifest = json.loads((root / "manifest.json").read_text())
     chunks = json.loads((root / "chunks.json").read_text())["chunks"]
     files = {"rows.bin": root / "rows.bin", "blocktimes.bin": root / "blocktimes.bin", "chunks.json": root / "chunks.json"}
+    if (root / "blocktimes-delta.bin").is_file():
+        files["blocktimes-delta.bin"] = root / "blocktimes-delta.bin"
     if include_manifest:
         files["manifest.json"] = root / "manifest.json"
     for c in chunks:
@@ -77,20 +82,30 @@ def main() -> int:
     root = a.dataset.resolve()
     prefix = a.prefix.rstrip("/") + "/"
     files = local_files(root, include_manifest=not a.no_manifest)
-    cfg = configparser.ConfigParser()
-    cfg.read(a.credentials)
+    access, secret = load_credentials(a.credentials)
     s3 = boto3.client(
         "s3", endpoint_url=a.endpoint, region_name="auto",
-        aws_access_key_id=cfg["default"]["aws_access_key_id"], aws_secret_access_key=cfg["default"]["aws_secret_access_key"],
+        aws_access_key_id=access, aws_secret_access_key=secret,
         config=Config(retries={"max_attempts": 8, "mode": "adaptive"}),
     )
-    remote: dict[str, dict] = {}
-    for page in s3.get_paginator("list_objects_v2").paginate(Bucket=a.bucket, Prefix=prefix):
-        for o in page.get("Contents", []):
-            remote[o["Key"][len(prefix):]] = {"size": o["Size"], "etag": o["ETag"].strip('"')}
+
+    def listing(p: str) -> dict[str, dict]:
+        out = {}
+        for page in s3.get_paginator("list_objects_v2").paginate(Bucket=a.bucket, Prefix=p):
+            for o in page.get("Contents", []):
+                out[o["Key"][len(p):]] = {"size": o["Size"], "etag": o["ETag"].strip('"')}
+        return out
+
+    manifest = json.loads((root / "manifest.json").read_text())
+    shas = {e["file"]: e["sha256"] for e in manifest["snapshots"] + json.loads((root / "chunks.json").read_text())["chunks"]}
+    remote = listing(prefix)
+    blobs = listing(BLOBS)
+    unexpected = set(remote) - (set(files) - set(shas))
+    remote = {rel: o for rel, o in remote.items() if rel not in unexpected}
+    remote.update({rel: blobs[sha] for rel, sha in shas.items() if sha in blobs})
     problems: list[str] = []
     bad: set[str] = set()
-    for rel in sorted(set(remote) - set(files)):
+    for rel in sorted(unexpected):
         problems.append(f"unexpected remote object {rel}")
     for rel in sorted(set(files) - set(remote)):
         problems.append(f"missing remote object {rel}")

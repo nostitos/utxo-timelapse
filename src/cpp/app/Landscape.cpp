@@ -595,6 +595,52 @@ auto crc32(void const* data, size_t size) -> uint32_t {
 #endif
 }
 
+auto encodeBlockTimesDelta(std::vector<uint32_t> const& times) -> std::string {
+    auto out = std::string(times.size() * 10, '\0');
+    auto* const begin = reinterpret_cast<uint8_t*>(out.data());
+    auto* p = begin;
+    int64_t previous = 0;
+    for (auto const t : times) {
+        auto const d = int64_t(t) - previous;
+        previous = t;
+        p = putVarint(p, (uint64_t(d) << 1U) ^ uint64_t(d >> 63)); // zigzag
+    }
+    out.resize(size_t(p - begin));
+    return out;
+}
+
+auto decodeBlockTimesDelta(uint8_t const* data, size_t size, uint32_t numBlocks) -> std::vector<uint32_t> {
+    auto out = std::vector<uint32_t>();
+    out.reserve(numBlocks);
+    int64_t t = 0;
+    size_t p = 0;
+    while (p < size) {
+        uint64_t z = 0;
+        for (unsigned shift = 0;; shift += 7) {
+            if (p >= size || shift > 63) {
+                fail(fmt::format("blocktimes-delta.bin: truncated varint at block {}", out.size()));
+            }
+            auto const b = data[p++];
+            z |= uint64_t(b & 0x7FU) << shift;
+            if (b < 0x80U) {
+                break;
+            }
+        }
+        t += int64_t(z >> 1U) ^ -int64_t(z & 1U);
+        if (t < 0 || t > int64_t(UINT32_MAX)) {
+            fail(fmt::format("blocktimes-delta.bin: time {} at block {}", t, out.size()));
+        }
+        if (out.size() == numBlocks) {
+            fail(fmt::format("blocktimes-delta.bin: more than {} blocks", numBlocks));
+        }
+        out.push_back(uint32_t(t));
+    }
+    if (out.size() != numBlocks) {
+        fail(fmt::format("blocktimes-delta.bin: {} blocks, expected {}", out.size(), numBlocks));
+    }
+    return out;
+}
+
 auto Grid::make(uint32_t numBlocks) -> Grid {
     if (numBlocks == 0) {
         fail("the grid needs at least one block");
@@ -788,6 +834,29 @@ auto RowTable::row(int64_t amount) const -> uint32_t {
         }
     }
     return lo;
+}
+
+auto RowTable::fromBytes(std::vector<uint8_t> const& bytes) -> RowTable {
+    if (bytes.size() != size_t(kRows) * 8) {
+        fail("rows.bin must hold 2072 float64 values");
+    }
+    auto t = RowTable();
+    for (uint32_t r = 0; r < kRows; ++r) {
+        auto const bits = get64(bytes.data() + size_t(r) * 8);
+        auto d = 0.0;
+        std::memcpy(&d, &bits, 8);
+        if (!(d >= 1.0 && d <= 1e13) || d != std::floor(d)) {
+            fail(fmt::format("rows.bin row {} holds {}, not a whole amount from 1 to 10^13 sat", r, d));
+        }
+        t.mMinAmt[r] = static_cast<int64_t>(d);
+        if (r > 0 && t.mMinAmt[r - 1] < t.mMinAmt[r]) {
+            fail(fmt::format("rows.bin is not non-increasing at row {}", r));
+        }
+    }
+    if (t.mMinAmt[kRows - 1] != 1) {
+        fail("rows.bin: minAmt[2071] must be 1");
+    }
+    return t;
 }
 
 auto RowTable::bytes() const -> std::string {
@@ -1224,9 +1293,73 @@ auto defaultThreads(unsigned requested) -> unsigned {
     return std::max(2U, std::min(4U, hw / 2));
 }
 
+// One manifest snapshot entry; a full and a differential build write them the same way.
+struct SnapshotEntry {
+    uint32_t block{};
+    std::string file;
+    uint64_t bytes{};
+    std::string sha;
+    uint64_t blkEnd{};
+};
+
+auto chunksJsonText(std::vector<ChunkEntry> const& chunks) -> std::string {
+    auto cj = std::string("{\"format\": \"utxo-landscape-chunks-1\", \"chunks\": [");
+    for (auto const& e : chunks) {
+        cj += fmt::format("{}\n  {{\"index\": {}, \"file\": \"{}\", \"firstBlock\": {}, \"lastBlock\": {}, \"blkOffset\": {}, "
+                          "\"bytes\": {}, \"sha256\": \"{}\"}}",
+                          e.index == 0 ? "" : ",", e.index, chunkName(e.index), e.firstBlock, e.lastBlock, e.offset, e.bytes,
+                          hex(e.sha));
+    }
+    return cj + "\n]}\n";
+}
+
+// manifest.json up to and including tipTotals, then 'tail' (source and build) and the closing brace.
+auto manifestText(Cfg const& c, Grid const& grid, uint32_t end, uint32_t tipTime, std::string const& tipHash, uint64_t chunkTarget,
+                  uint64_t interval, std::vector<SnapshotEntry> const& snapshots, Totals const& tipTotals,
+                  std::string const& tail) -> std::string {
+    auto sj = std::string("[");
+    for (size_t i = 0; i < snapshots.size(); ++i) {
+        auto const& w = snapshots[i];
+        sj += fmt::format("{}\n    {{\"block\": {}, \"file\": \"{}\", \"bytes\": {}, \"sha256\": \"{}\", \"blkEnd\": {}}}",
+                          i == 0 ? "" : ",", w.block, w.file, w.bytes, w.sha, w.blkEnd);
+    }
+    sj += "\n  ]";
+    auto m = std::string("{\n");
+    m += "  \"format\": \"utxo-landscape-1\",\n";
+    m += fmt::format("  \"createdUtc\": \"{}\",\n", utcNow());
+    m += fmt::format("  \"numBlocks\": {}, \"tip\": {}, \"tipTime\": {}, \"tipHash\": \"{}\",\n", end + 1, end, tipTime, tipHash);
+    m += "  \"grid\": " + gridJson(grid) + ",\n";
+    m += fmt::format("  \"axis\": {{\"graphRect\": [{},{},{},{}], \"minSatoshi\": {}, \"maxSatoshi\": {}, "
+                     "\"compressLowSatoshi\": true, \"compressTopSatoshi\": true, \"whiteHotTailMinSatoshi\": {}, "
+                     "\"epochBlocks\": {}, \"epochRatio\": {}, \"epochTransitionBlocks\": {}}},\n",
+                     c.graphRect.x, c.graphRect.y, c.graphRect.w, c.graphRect.h, c.minSatoshi, c.maxSatoshi,
+                     c.whiteHotTailMinSatoshi, c.epochBlocks, c.epochRatio, c.epochTransitionBlocks);
+    m += fmt::format("  \"weightThresholdSatoshi\": {},\n", kSmallMaxSatoshi);
+    m += "  \"files\": {\"rows\": \"rows.bin\", \"blocktimes\": \"blocktimes.bin\", \"blocktimesDelta\": \"blocktimes-delta.bin\", "
+         "\"chunks\": \"chunks.json\"},\n";
+    m += fmt::format("  \"chunkBytesTarget\": {},\n", chunkTarget);
+    m += fmt::format("  \"snapshotIntervalBytes\": {},\n", interval);
+    m += "  \"snapshots\": " + sj + ",\n";
+    m += fmt::format("  \"tipTotals\": {{\"countSmall\": {}, \"countLarge\": {}, \"satsSmall\": {}, \"satsLarge\": {}}},\n",
+                     tipTotals.countSmall, tipTotals.countLarge, tipTotals.satsSmall, tipTotals.satsLarge);
+    return m + tail + "}\n";
+}
+
+void writeManifest(std::filesystem::path const& out, std::string const& text) {
+    auto const tmp = out / "manifest.json.tmp";
+    writeText(tmp, text);
+    std::filesystem::rename(tmp, out / "manifest.json");
+}
+
+void buildDelta(BuildOptions const& o);
+
 } // namespace
 
 void buildDataset(BuildOptions const& o) {
+    if (o.base) {
+        buildDelta(o);
+        return;
+    }
     auto const started = Clock::now();
     requireFilmAxis(o.cfg);
     if (o.snapshotIntervalBytes == 0 || o.chunkBytes == 0) {
@@ -1431,61 +1564,32 @@ void buildDataset(BuildOptions const& o) {
         put32(reinterpret_cast<uint8_t*>(timeBytes.data()) + size_t(h) * 4, times[h]);
     }
     writeText(o.out / "blocktimes.bin", timeBytes);
+    writeText(o.out / "blocktimes-delta.bin", encodeBlockTimesDelta(times));
 
     uint64_t chunkBytes = 0;
-    auto cj = std::string("{\"format\": \"utxo-landscape-chunks-1\", \"chunks\": [");
     for (auto const& e : chunks) {
         chunkBytes += e.bytes;
-        cj += fmt::format("{}\n  {{\"index\": {}, \"file\": \"{}\", \"firstBlock\": {}, \"lastBlock\": {}, \"blkOffset\": {}, "
-                          "\"bytes\": {}, \"sha256\": \"{}\"}}",
-                          e.index == 0 ? "" : ",", e.index, chunkName(e.index), e.firstBlock, e.lastBlock, e.offset, e.bytes,
-                          hex(e.sha));
     }
-    cj += "\n]}\n";
-    writeText(o.out / "chunks.json", cj);
+    writeText(o.out / "chunks.json", chunksJsonText(chunks));
 
-    auto sj = std::string("[");
-    for (size_t i = 0; i < written.size(); ++i) {
-        auto const& w = written[i];
-        sj += fmt::format("{}\n    {{\"block\": {}, \"file\": \"{}\", \"bytes\": {}, \"sha256\": \"{}\", \"blkEnd\": {}}}",
-                          i == 0 ? "" : ",", w.block, snapshotName(w.block), w.bytes, hex(w.fileSha), w.blkEnd);
+    auto entries = std::vector<SnapshotEntry>();
+    for (auto const& w : written) {
+        entries.push_back({w.block, snapshotName(w.block), w.bytes, hex(w.fileSha), w.blkEnd});
     }
-    sj += "\n  ]";
 
     auto const& c = o.cfg;
     auto const totalSeconds = seconds(started, Clock::now());
     auto const& tipTotals = written.back().totals;
-    auto m = std::string("{\n");
-    m += "  \"format\": \"utxo-landscape-1\",\n";
-    m += fmt::format("  \"createdUtc\": \"{}\",\n", utcNow());
-    m += fmt::format("  \"numBlocks\": {}, \"tip\": {}, \"tipTime\": {}, \"tipHash\": \"{}\",\n", numBlocks, end, times[end],
-                     tipHash);
-    m += "  \"grid\": " + gridJson(grid) + ",\n";
-    m += fmt::format("  \"axis\": {{\"graphRect\": [{},{},{},{}], \"minSatoshi\": {}, \"maxSatoshi\": {}, "
-                     "\"compressLowSatoshi\": true, \"compressTopSatoshi\": true, \"whiteHotTailMinSatoshi\": {}, "
-                     "\"epochBlocks\": {}, \"epochRatio\": {}, \"epochTransitionBlocks\": {}}},\n",
-                     c.graphRect.x, c.graphRect.y, c.graphRect.w, c.graphRect.h, c.minSatoshi, c.maxSatoshi,
-                     c.whiteHotTailMinSatoshi, c.epochBlocks, c.epochRatio, c.epochTransitionBlocks);
-    m += fmt::format("  \"weightThresholdSatoshi\": {},\n", kSmallMaxSatoshi);
-    m += "  \"files\": {\"rows\": \"rows.bin\", \"blocktimes\": \"blocktimes.bin\", \"chunks\": \"chunks.json\"},\n";
-    m += fmt::format("  \"chunkBytesTarget\": {},\n", o.chunkBytes);
-    m += fmt::format("  \"snapshotIntervalBytes\": {},\n", o.snapshotIntervalBytes);
-    m += "  \"snapshots\": " + sj + ",\n";
-    m += fmt::format("  \"tipTotals\": {{\"countSmall\": {}, \"countLarge\": {}, \"satsSmall\": {}, \"satsLarge\": {}}},\n",
-                     tipTotals.countSmall, tipTotals.countLarge, tipTotals.satsSmall, tipTotals.satsLarge);
-    m += fmt::format("  \"source\": {{\"blk\": {}, \"blkBytes\": {}, \"blkEnd\": {}, \"history\": {}, \"historyNumBlocks\": {}, "
-                     "\"historyNumRecords\": {}, \"blockTimesFromHistory\": {}}},\n",
-                     jsonString(c.blkFile), blk.size(), offs[numBlocks], jsonString(c.historyFile), history.header.numBlocks,
-                     history.header.numRecords, fromHistory);
-    m += fmt::format("  \"build\": {{\"seconds\": {:.1f}, \"replaySeconds\": {:.1f}, \"snapshotWaitSeconds\": {:.1f}, "
+    auto tail = fmt::format("  \"source\": {{\"blk\": {}, \"blkBytes\": {}, \"blkEnd\": {}, \"history\": {}, \"historyNumBlocks\": {}, "
+                            "\"historyNumRecords\": {}, \"blockTimesFromHistory\": {}}},\n",
+                            jsonString(c.blkFile), blk.size(), offs[numBlocks], jsonString(c.historyFile), history.header.numBlocks,
+                            history.header.numRecords, fromHistory);
+    tail += fmt::format("  \"build\": {{\"seconds\": {:.1f}, \"replaySeconds\": {:.1f}, \"snapshotWaitSeconds\": {:.1f}, "
                      "\"snapshotCopySeconds\": {:.1f}, \"changes\": {}, \"snapshotCount\": {}, \"snapshotBytes\": {}, "
                      "\"chunkCount\": {}, \"chunkBytes\": {}, \"threads\": {},\n    \"eras\": {}}}\n",
                      totalSeconds, replaySeconds, waitSeconds, copySeconds, changes, written.size(), snapshotBytes.load(),
                      chunks.size(), chunkBytes, threads, eraJson(eras, end));
-    m += "}\n";
-    auto const tmp = o.out / "manifest.json.tmp";
-    writeText(tmp, m);
-    std::filesystem::rename(tmp, o.out / "manifest.json");
+    writeManifest(o.out, manifestText(c, grid, end, times[end], tipHash, o.chunkBytes, o.snapshotIntervalBytes, entries, tipTotals, tail));
 
     LOG("landscape_build: done in {:.1f} s (replay {:.1f} s, waiting for workers {:.1f} s, copies {:.1f} s, waiting for "
         "reads {:.1f} s)",
@@ -1567,7 +1671,8 @@ auto verifyDataset(VerifyOptions const& o) -> bool {
                       u64(g, "l0Columns") == grid.l0Columns && u64(g, "tileSize") == kTileSize && u64(g, "border") == 1 &&
                       u64(g, "tiles") == grid.tiles;
             uint32_t l = 0;
-            for (auto lv : g["levels"].get_array().value()) {
+            auto levels = g["levels"].get_array().value(); // a copy: value() of a temporary result dangles
+            for (auto lv : levels) {
                 if (l >= kLevels) {
                     ok = false;
                     break;
@@ -1580,7 +1685,8 @@ auto verifyDataset(VerifyOptions const& o) -> bool {
             }
             auto const a = manifest["axis"].value();
             auto rect = std::vector<uint64_t>();
-            for (auto v : a["graphRect"].get_array().value()) {
+            auto graphRect = a["graphRect"].get_array().value();
+            for (auto v : graphRect) {
                 rect.push_back(v.get_uint64().value());
             }
             ok = ok && l == kLevels && rect == std::vector<uint64_t>{0, 10, 3720, kRows} && u64(a, "minSatoshi") == 1 &&
@@ -1593,7 +1699,8 @@ auto verifyDataset(VerifyOptions const& o) -> bool {
         auto const interval = u64(manifest, "snapshotIntervalBytes");
         auto const chunkTarget = u64(manifest, "chunkBytesTarget");
         auto snapshots = std::vector<ManifestSnapshot>();
-        for (auto s : manifest["snapshots"].get_array().value()) {
+        auto snapshotList = manifest["snapshots"].get_array().value();
+        for (auto s : snapshotList) {
             snapshots.push_back({static_cast<uint32_t>(u64(s, "block")), str(s, "file"), u64(s, "bytes"), str(s, "sha256"),
                                  u64(s, "blkEnd")});
         }
@@ -1635,6 +1742,17 @@ auto verifyDataset(VerifyOptions const& o) -> bool {
             checks.add("blocktimes.bin vs history", bad == 0,
                        fmt::format("{} blocks compared, {} mismatches", covered, bad));
         }
+        // blocktimes-delta.bin, when the manifest names it (datasets built since November 2026).
+        if (auto const delta = manifest["files"]["blocktimesDelta"]; !delta.error()) {
+            auto const bytes = readFileBytes(o.data / std::string(delta.get_string().value()));
+            auto const decoded = decodeBlockTimesDelta(bytes.data(), bytes.size(), numBlocks);
+            uint64_t bad = 0;
+            for (uint32_t h = 0; h < numBlocks; ++h) {
+                bad += decoded[h] != get32(timesFile.data() + size_t(h) * 4) ? 1 : 0;
+            }
+            checks.add("blocktimes-delta.bin", bad == 0,
+                       fmt::format("{} bytes for {} blocks, {} differ from blocktimes.bin", bytes.size(), numBlocks, bad));
+        }
 
         // Chunks.
         {
@@ -1649,7 +1767,8 @@ auto verifyDataset(VerifyOptions const& o) -> bool {
                 std::string file, sha;
             };
             auto list = std::vector<C>();
-            for (auto e : cj["chunks"].get_array().value()) {
+            auto chunkList = cj["chunks"].get_array().value();
+            for (auto e : chunkList) {
                 list.push_back({static_cast<uint32_t>(u64(e, "index")), static_cast<uint32_t>(u64(e, "firstBlock")),
                                 static_cast<uint32_t>(u64(e, "lastBlock")), u64(e, "blkOffset"), u64(e, "bytes"), str(e, "file"),
                                 str(e, "sha256")});
@@ -2144,6 +2263,440 @@ auto verifyDataset(VerifyOptions const& o) -> bool {
 
     auto ok = !checks.entries.empty();
     fmt::print("\nlandscape_verify summary ({}, {:.1f} s)\n", o.data.string(), seconds(started, Clock::now()));
+    for (auto const& e : checks.entries) {
+        fmt::print("  [{}] {}: {}\n", e.ok ? "PASS" : "FAIL", e.name, e.detail);
+        ok = ok && e.ok;
+    }
+    fmt::print("RESULT: {}\n", ok ? "PASS" : "FAIL");
+    std::fflush(stdout);
+    return ok;
+}
+
+// ---------------------------------------------------------------------------
+// Differential build (BuildOptions::base) and its check
+
+namespace {
+
+auto parseHash(std::string const& s) -> Hash {
+    auto h = Hash();
+    if (s.size() != 64) {
+        fail("bad SHA-256 " + s);
+    }
+    for (size_t i = 0; i < h.size(); ++i) {
+        h[i] = static_cast<uint8_t>(std::stoul(s.substr(2 * i, 2), nullptr, 16));
+    }
+    if (hex(h) != s) {
+        fail("SHA-256 not in lowercase hex: " + s);
+    }
+    return h;
+}
+
+// What a differential build reads of a dataset: manifest.json, chunks.json, blocktimes.bin and,
+// for a base, its tip snapshot. The other snapshots and chunks may be absent.
+struct DatasetFiles {
+    std::filesystem::path dir;
+    uint32_t tip{};
+    uint64_t chunkTarget{};
+    uint64_t interval{};
+    std::vector<SnapshotEntry> snapshots; // ascending; the last is the tip
+    std::vector<ChunkEntry> chunks;
+    std::vector<uint32_t> times;
+    Totals tipTotals{};
+    std::string historySource; // the manifest source's history fields, as ", \"key\": value" text
+};
+
+auto readDatasetFiles(std::filesystem::path const& dir) -> DatasetFiles {
+    auto d = DatasetFiles();
+    d.dir = dir;
+    auto mp = simdjson::dom::parser();
+    auto const m = mp.load((dir / "manifest.json").string()).value();
+    if (str(m, "format") != "utxo-landscape-1") {
+        fail(dir.string() + ": manifest format is not utxo-landscape-1");
+    }
+    d.tip = static_cast<uint32_t>(u64(m, "tip"));
+    if (u64(m, "numBlocks") != uint64_t(d.tip) + 1) {
+        fail(dir.string() + ": numBlocks is not tip + 1");
+    }
+    d.chunkTarget = u64(m, "chunkBytesTarget");
+    d.interval = u64(m, "snapshotIntervalBytes");
+    auto snapshotList = m["snapshots"].get_array().value();
+    for (auto e : snapshotList) {
+        d.snapshots.push_back({static_cast<uint32_t>(u64(e, "block")), str(e, "file"), u64(e, "bytes"), str(e, "sha256"), u64(e, "blkEnd")});
+    }
+    if (d.snapshots.empty() || d.snapshots.back().block != d.tip) {
+        fail(dir.string() + ": the last snapshot is not at the tip");
+    }
+    auto const t = m["tipTotals"].value();
+    d.tipTotals = {t["countSmall"].get_int64().value(), t["countLarge"].get_int64().value(), t["satsSmall"].get_int64().value(),
+                   t["satsLarge"].get_int64().value()};
+    if (auto s = m["source"]; !s.error()) {
+        auto const source = s.value();
+        if (auto h = source["history"]; !h.error()) {
+            d.historySource += ", \"history\": " + jsonString(std::string(h.get_string().value()));
+        }
+        for (char const* key : {"historyNumBlocks", "historyNumRecords", "blockTimesFromHistory"}) {
+            if (auto v = source[key]; !v.error()) {
+                d.historySource += fmt::format(", \"{}\": {}", key, v.get_uint64().value());
+            }
+        }
+    }
+    auto cp = simdjson::dom::parser();
+    auto const c = cp.load((dir / "chunks.json").string()).value();
+    auto chunkList = c["chunks"].get_array().value();
+    for (auto e : chunkList) {
+        d.chunks.push_back({static_cast<uint32_t>(u64(e, "index")), static_cast<uint32_t>(u64(e, "firstBlock")),
+                            static_cast<uint32_t>(u64(e, "lastBlock")), u64(e, "blkOffset"), u64(e, "bytes"), parseHash(str(e, "sha256"))});
+        if (d.chunks.back().index + 1 != d.chunks.size()) {
+            fail(dir.string() + ": chunks.json is not in index order");
+        }
+    }
+    if (d.chunks.empty() || d.chunks.back().lastBlock != d.tip) {
+        fail(dir.string() + ": the chunks do not end at the tip");
+    }
+    auto const bt = readFileBytes(dir / "blocktimes.bin");
+    if (bt.size() != (size_t(d.tip) + 1) * 4) {
+        fail(dir.string() + ": blocktimes.bin has the wrong size");
+    }
+    d.times.resize(size_t(d.tip) + 1);
+    for (size_t h = 0; h < d.times.size(); ++h) {
+        d.times[h] = get32(bt.data() + h * 4);
+    }
+    return d;
+}
+
+// The exact L0 state at d's tip, from its tip snapshot, which must match the manifest.
+void loadTipState(DatasetFiles const& d, Grid const& grid, State& state) {
+    auto const& e = d.snapshots.back();
+    auto const bytes = readFileBytes(d.dir / e.file);
+    if (bytes.size() != e.bytes || hex(sha256(bytes.data(), bytes.size())) != e.sha) {
+        fail(d.dir.string() + ": " + e.file + " differs from the manifest");
+    }
+    auto levels = Levels();
+    auto const header = decodeSnapshot(grid, bytes.data(), bytes.size(), levels);
+    if (header.block != d.tip || header.blkEnd != e.blkEnd || header.totals != d.tipTotals) {
+        fail(d.dir.string() + ": the tip snapshot's header differs from the manifest");
+    }
+    std::copy(levels.owned[0].begin(), levels.owned[0].end(), state.l0());
+}
+
+auto sameChunk(ChunkEntry const& a, ChunkEntry const& b) -> bool {
+    return a.firstBlock == b.firstBlock && a.lastBlock == b.lastBlock && a.offset == b.offset && a.bytes == b.bytes;
+}
+
+void buildDelta(BuildOptions const& o) {
+    auto const started = Clock::now();
+    requireFilmAxis(o.cfg);
+    if (o.cfg.blkFile.empty()) {
+        fail("the config needs blkFile");
+    }
+    auto const base = readDatasetFiles(*o.base);
+    prepareOutput(o.out);
+    LOG("landscape_build: differential from {} (tip {}), output {}", o.base->string(), base.tip, o.out.string());
+
+    auto const blk = util::Mmap(o.cfg.blkFile);
+    if (!blk.is_open()) {
+        fail("cannot open BLK source " + o.cfg.blkFile);
+    }
+    auto const view = blk.view();
+    auto const index = loadIndex(o.cfg.blkFile, view);
+    auto const end = o.end ? *o.end : static_cast<uint32_t>(index.size() - 1);
+    if (end >= index.size()) {
+        fail(fmt::format("-end={} is beyond the BLK source tip {}", end, index.size() - 1));
+    }
+    if (end <= base.tip) {
+        fail(fmt::format("-end={} is not past the base's tip {}", end, base.tip));
+    }
+    auto const numBlocks = end + 1;
+    auto const grid = Grid::make(numBlocks);
+    auto offs = std::vector<uint64_t>(size_t(numBlocks) + 1);
+    for (uint32_t h = 0; h <= numBlocks; ++h) {
+        offs[h] = index.offset(h);
+    }
+    if (base.snapshots.back().blkEnd != offs[base.tip + 1]) {
+        fail(fmt::format("the BLK does not match the base: its block {} ends at byte {}, the base's tip snapshot at {}", base.tip,
+                         offs[base.tip + 1], base.snapshots.back().blkEnd));
+    }
+    // The published row table, not this platform's computation of the film's rows (RowTable::fromBytes).
+    auto const rows = RowTable::fromBytes(readFileBytes(*o.base / "rows.bin"));
+    {
+        auto const film = RowTable::fromFilm(FilmRows(o.cfg));
+        auto differ = 0;
+        for (uint32_t r = 0; r < kRows; ++r) {
+            differ += film.minAmt(r) != rows.minAmt(r);
+        }
+        if (differ > 0) {
+            LOG("landscape_build: this platform's film rows differ from the base's rows.bin in {} rows; using rows.bin", differ);
+        }
+    }
+
+    // Chunks follow from the BLK offsets alone, so the base's are a prefix of this plan, except
+    // its last one when it was not full.
+    auto chunks = planChunks(offs, end, base.chunkTarget);
+    size_t reused = 0;
+    while (reused < base.chunks.size() && reused < chunks.size() && sameChunk(chunks[reused], base.chunks[reused])) {
+        chunks[reused].sha = base.chunks[reused].sha;
+        ++reused;
+    }
+    if (reused + 1 < base.chunks.size()) {
+        fail(fmt::format("the chunk plan differs from the base's at chunk {} of {}", reused, base.chunks.size()));
+    }
+    if (o.checkBase) {
+        // The reused chunks must be this BLK's bytes, or the new ones would continue another file.
+        auto next = std::atomic<size_t>(0);
+        auto bad = std::atomic<int64_t>(-1);
+        auto threads = std::vector<std::thread>();
+        for (unsigned t = 0; t < 2; ++t) {
+            threads.emplace_back([&] {
+                for (auto i = next++; i < reused; i = next++) {
+                    if (sha256(view.data() + chunks[i].offset, chunks[i].bytes) != chunks[i].sha) {
+                        bad = static_cast<int64_t>(i);
+                    }
+                }
+            });
+        }
+        for (auto& t : threads) {
+            t.join();
+        }
+        if (bad.load() >= 0) {
+            fail(fmt::format("chunk {} of the base differs from this BLK's bytes", bad.load()));
+        }
+        LOG("landscape_build: the base's {} chunks equal this BLK", reused);
+    }
+    uint64_t newChunkBytes = 0;
+    for (size_t i = reused; i < chunks.size(); ++i) {
+        auto& e = chunks[i];
+        writeFileDurable(o.out / chunkName(e.index), view.data() + e.offset, e.bytes);
+        e.sha = sha256(view.data() + e.offset, e.bytes);
+        newChunkBytes += e.bytes;
+    }
+
+    // Snapshots at or before the base's tip are the base's: the schedule also follows from the
+    // offsets, and a snapshot's bytes depend only on its block. The rest come from replaying the
+    // new blocks onto the base's tip state.
+    auto const schedule = snapshotSchedule(offs, end, base.interval);
+    auto baseAt = std::map<uint32_t, SnapshotEntry const*>();
+    for (auto const& e : base.snapshots) {
+        baseAt[e.block] = &e;
+    }
+    auto entries = std::vector<SnapshotEntry>();
+    size_t next = 0;
+    for (; next < schedule.size() && schedule[next] <= base.tip; ++next) {
+        auto const it = baseAt.find(schedule[next]);
+        if (it == baseAt.end() || it->second->blkEnd != offs[schedule[next] + 1]) {
+            fail(fmt::format("the base has no snapshot at block {}, which the schedule names", schedule[next]));
+        }
+        entries.push_back(*it->second);
+    }
+    auto const reusedSnapshots = entries.size();
+    auto state = State(grid);
+    loadTipState(base, grid, state);
+    auto times = base.times;
+    times.resize(numBlocks);
+    auto cib = ChangesInBlock();
+    auto levels = Levels();
+    auto out = std::vector<uint8_t>();
+    auto tipHash = std::string();
+    auto tipTotals = Totals();
+    uint64_t changes = 0;
+    uint64_t newSnapshotBytes = 0;
+    auto const replayStarted = Clock::now();
+    {
+        auto stream = BlockStream(o.cfg.blkFile, offs, base.tip + 1, end);
+        while (auto const* segment = stream.next()) {
+            for (auto h = segment->first; h <= segment->last; ++h) {
+                decodeRecord(segment->bytes.data(), offs[h] - segment->offset, offs[h + 1] - segment->offset, h, cib);
+                times[h] = cib.blockData().time;
+                changes += state.applyBlock(cib, rows, +1);
+                if (h == end) {
+                    tipHash = util::toHex(cib.blockData().hash);
+                }
+                if (next < schedule.size() && schedule[next] == h) {
+                    ++next;
+                    aggregate(grid, state.l0(), h / kBlocksPerColumn + 1, levels);
+                    auto const header = encodeSnapshot(grid, levels.cells, h, offs[h + 1], out);
+                    writeFileDurable(o.out / snapshotName(h), out.data(), out.size());
+                    entries.push_back({h, snapshotName(h), out.size(), hex(sha256(out.data(), out.size())), offs[h + 1]});
+                    newSnapshotBytes += out.size();
+                    tipTotals = header.totals;
+                }
+            }
+        }
+    }
+    if (next != schedule.size() || entries.back().block != end) {
+        fail("not every snapshot was written");
+    }
+    auto const replaySeconds = seconds(replayStarted, Clock::now());
+
+    writeText(o.out / "rows.bin", rows.bytes());
+    auto timeBytes = std::string(size_t(numBlocks) * 4, '\0');
+    for (uint32_t h = 0; h < numBlocks; ++h) {
+        put32(reinterpret_cast<uint8_t*>(timeBytes.data()) + size_t(h) * 4, times[h]);
+    }
+    writeText(o.out / "blocktimes.bin", timeBytes);
+    writeText(o.out / "blocktimes-delta.bin", encodeBlockTimesDelta(times));
+    writeText(o.out / "chunks.json", chunksJsonText(chunks));
+    auto const totalSeconds = seconds(started, Clock::now());
+    auto tail = fmt::format("  \"source\": {{\"blk\": {}, \"blkBytes\": {}, \"blkEnd\": {}{}}},\n", jsonString(o.cfg.blkFile), blk.size(),
+                            offs[numBlocks], base.historySource);
+    tail += fmt::format("  \"build\": {{\"base\": {{\"tip\": {}, \"tipSha256\": \"{}\"}}, \"seconds\": {:.1f}, \"replaySeconds\": {:.1f}, "
+                        "\"changes\": {}, \"reusedChunks\": {}, \"newChunks\": {}, \"newChunkBytes\": {}, \"reusedSnapshots\": {}, "
+                        "\"newSnapshots\": {}, \"newSnapshotBytes\": {}}}\n",
+                        base.tip, base.snapshots.back().sha, totalSeconds, replaySeconds, changes, reused, chunks.size() - reused,
+                        newChunkBytes, reusedSnapshots, entries.size() - reusedSnapshots, newSnapshotBytes);
+    writeManifest(o.out, manifestText(o.cfg, grid, end, times[end], tipHash, base.chunkTarget, base.interval, entries, tipTotals, tail));
+    LOG("landscape_build: differential build to {} in {:.1f} s: {} new chunks ({} bytes), {} new snapshots ({} bytes), {} reused "
+        "chunks, {} reused snapshots",
+        end, totalSeconds, chunks.size() - reused, newChunkBytes, entries.size() - reusedSnapshots, newSnapshotBytes, reused,
+        reusedSnapshots);
+}
+
+} // namespace
+
+auto verifyDelta(DeltaVerifyOptions const& o) -> bool {
+    auto const started = Clock::now();
+    auto checks = Checks();
+    try {
+        requireFilmAxis(o.cfg);
+        auto const base = readDatasetFiles(o.base);
+        auto const next = readDatasetFiles(o.data);
+        auto const rows = RowTable::fromBytes(readFileBytes(o.base / "rows.bin"));
+        if (next.tip <= base.tip) {
+            fail("the dataset does not extend the base");
+        }
+        auto const grid = Grid::make(next.tip + 1);
+
+        // What the base published stays: its chunks but the last, its snapshots and block times.
+        size_t firstNew = 0;
+        while (firstNew < base.chunks.size() && firstNew < next.chunks.size() && sameChunk(base.chunks[firstNew], next.chunks[firstNew]) &&
+               base.chunks[firstNew].sha == next.chunks[firstNew].sha) {
+            ++firstNew;
+        }
+        auto baseAt = std::map<uint32_t, SnapshotEntry const*>();
+        for (auto const& e : base.snapshots) {
+            baseAt[e.block] = &e;
+        }
+        size_t kept = 0;
+        auto keptSame = true;
+        auto newSnapshots = std::map<uint32_t, std::vector<uint8_t>>();
+        size_t badFiles = 0;
+        uint64_t newBytes = 0;
+        for (auto const& e : next.snapshots) {
+            if (e.block <= base.tip) {
+                auto const it = baseAt.find(e.block);
+                keptSame = keptSame && it != baseAt.end() && it->second->sha == e.sha && it->second->bytes == e.bytes &&
+                           it->second->blkEnd == e.blkEnd;
+                ++kept;
+                continue;
+            }
+            auto bytes = readFileBytes(o.data / e.file);
+            badFiles += bytes.size() != e.bytes || hex(sha256(bytes.data(), bytes.size())) != e.sha;
+            newBytes += bytes.size();
+            newSnapshots[e.block] = std::move(bytes);
+        }
+        auto const timesSame = std::equal(base.times.begin(), base.times.end(), next.times.begin());
+        checks.add("unchanged from the base", firstNew + 1 >= base.chunks.size() && keptSame && timesSame,
+                   fmt::format("{} of {} base chunks identical, {} base snapshots {}, block times through {} {}", firstNew,
+                               base.chunks.size(), kept, keptSame ? "identical" : "CHANGED", base.tip, timesSame ? "identical" : "CHANGED"));
+
+        auto chunkBytes = std::vector<std::vector<uint8_t>>();
+        auto contiguous = next.chunks.back().lastBlock == next.tip;
+        for (size_t i = firstNew; i < next.chunks.size(); ++i) {
+            auto const& e = next.chunks[i];
+            auto bytes = readFileBytes(o.data / chunkName(e.index));
+            badFiles += bytes.size() != e.bytes || sha256(bytes.data(), bytes.size()) != e.sha;
+            if (i > 0) {
+                auto const& p = next.chunks[i - 1];
+                contiguous = contiguous && p.offset + p.bytes == e.offset && p.lastBlock + 1 == e.firstBlock;
+            }
+            newBytes += bytes.size();
+            chunkBytes.push_back(std::move(bytes));
+        }
+        checks.add("new files", badFiles == 0 && contiguous,
+                   fmt::format("{} chunks and {} snapshots, {} bytes, {} differ from their SHA-256, chunks {}", chunkBytes.size(),
+                               newSnapshots.size(), newBytes, badFiles, contiguous ? "contiguous" : "NOT contiguous"));
+        if (badFiles != 0 || !contiguous) {
+            fail("new files are missing or damaged");
+        }
+
+        // Forward: the base's tip state and the new chunks give every new snapshot and block time.
+        auto state = State(grid);
+        loadTipState(base, grid, state);
+        auto const baseL0 = std::vector<Cell>(state.l0(), state.l0() + grid.levels[0].cells());
+        struct Record {
+            size_t chunk;
+            uint64_t begin;
+            uint64_t end;
+            uint32_t height;
+        };
+        auto records = std::vector<Record>();
+        auto cib = ChangesInBlock();
+        auto levels = Levels();
+        auto reports = std::vector<std::string>();
+        uint64_t mismatches = 0;
+        size_t compared = 0;
+        size_t badTimes = 0;
+        for (size_t c = 0; c < chunkBytes.size(); ++c) {
+            auto const& e = next.chunks[firstNew + c];
+            auto const* data = reinterpret_cast<char const*>(chunkBytes[c].data());
+            auto const size = chunkBytes[c].size();
+            uint64_t pos = 0;
+            for (auto h = e.firstBlock; h <= e.lastBlock; ++h) {
+                if (pos + 12 > size || pos + 12 + get32(chunkBytes[c].data() + pos + 8) > size) {
+                    fail(fmt::format("chunk {} ends inside block {}", e.index, h));
+                }
+                auto const endPos = pos + 12 + get32(chunkBytes[c].data() + pos + 8);
+                if (h > base.tip) {
+                    decodeRecord(data, pos, endPos, h, cib);
+                    badTimes += cib.blockData().time != next.times[h];
+                    state.applyBlock(cib, rows, +1);
+                    records.push_back({c, pos, endPos, h});
+                    if (auto const it = newSnapshots.find(h); it != newSnapshots.end()) {
+                        aggregate(grid, state.l0(), h / kBlocksPerColumn + 1, levels);
+                        auto const view = openSnapshot(grid, it->second.data(), it->second.size());
+                        mismatches += compareSnapshot(grid, view, levels.cells, 5, reports) + (view.header.block != h);
+                        ++compared;
+                        if (h == next.tip && view.header.totals != next.tipTotals) {
+                            ++mismatches;
+                            reports.push_back("the tip snapshot's totals differ from the manifest's tipTotals");
+                        }
+                    }
+                }
+                pos = endPos;
+            }
+            if (pos != size) {
+                fail(fmt::format("chunk {} has {} bytes after block {}", e.index, size - pos, e.lastBlock));
+            }
+        }
+        auto lines = std::string();
+        for (auto const& r : reports) {
+            lines += "; " + r;
+        }
+        checks.add("forward replay",
+                   compared == newSnapshots.size() && mismatches == 0 && badTimes == 0 && records.size() == next.tip - base.tip,
+                   fmt::format("blocks {}..{}: {} snapshots compared, {} mismatching cells, {} block times differ{}", base.tip + 1, next.tip,
+                               compared, mismatches, badTimes, lines));
+
+        // Backward: undoing the new blocks gives the base's tip state exactly.
+        for (auto it = records.rbegin(); it != records.rend(); ++it) {
+            decodeRecord(reinterpret_cast<char const*>(chunkBytes[it->chunk].data()), it->begin, it->end, it->height, cib);
+            state.applyBlock(cib, rows, -1);
+        }
+        auto const back = std::equal(baseL0.begin(), baseL0.end(), state.l0());
+        checks.add("backward replay", back, fmt::format("{} blocks undone {} the base's tip state", records.size(), back ? "to" : "DIFFER from"));
+
+        auto const delta = readFileBytes(o.data / "blocktimes-delta.bin");
+        auto const deltaOk = decodeBlockTimesDelta(delta.data(), delta.size(), next.tip + 1) == next.times;
+        auto const rowBytes = readFileBytes(o.data / "rows.bin");
+        auto const rowsOk = rowBytes == readFileBytes(o.base / "rows.bin");
+        checks.add("metadata", deltaOk && rowsOk,
+                   fmt::format("blocktimes-delta.bin {}, rows.bin {}", deltaOk ? "equals blocktimes.bin" : "DIFFERS",
+                               rowsOk ? "equals the base's" : "DIFFERS from the base's"));
+    } catch (std::exception const& e) {
+        checks.add("fatal", false, e.what());
+    }
+
+    auto ok = !checks.entries.empty();
+    fmt::print("\nlandscape_verify_delta summary ({} on {}, {:.1f} s)\n", o.data.string(), o.base.string(), seconds(started, Clock::now()));
     for (auto const& e : checks.entries) {
         fmt::print("  [{}] {}: {}\n", e.ok ? "PASS" : "FAIL", e.name, e.detail);
         ok = ok && e.ok;

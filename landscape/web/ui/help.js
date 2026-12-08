@@ -21,7 +21,17 @@ const SECTIONS = [
     [['M', '~Sound button'], 'Sound on or off: a click for each spend flash on screen while playing, darker for older coins, louder for more BTC and nearer the view; the engine in plane mode'],
   ]],
   ['Sharing', [
-    [['~Share button'], 'Copy the current location, block and appearance, or a selected cell with its details open. Cell links open paused; view links can autoplay.'],
+    [['~Share button'], 'Copy the current location, block and appearance, a selected cell with its details open, or an open transaction. Cell and transaction links open paused; view links can autoplay.'],
+  ]],
+  ['Transactions', [
+    [['~Block field'], 'Paste a transaction id and press Enter: the landscape goes to its block and draws it, ribbons rising red from the coins it spent to a white bridge above the block and falling green to the coins it made'],
+    [['~Trace'], 'In a cell\u2019s outputs, open the transaction that created that output'],
+    [['~\u2190 tx', '~tx \u2192'], 'Open the transaction that created an input or spent an output; the ones before stay as a dim trail'],
+    [['~Follow back', '~Follow forward'], 'Hop on by itself along the largest input or output, one transaction after another, until the coin was newly mined or is unspent; Stop or Esc ends it'],
+    [['~Replay the flow'], 'Run the pulse from the coins spent to the coins made again; outputs spent by the block shown are hollow'],
+    [['~Look for exchanges'], 'With owner data: name the exchanges among its coins and colour their ribbons; Light shows one in the Owners view'],
+    [['~Row or ribbon'], 'Point at a row of the card or at a ribbon to light the other'],
+    [['Esc'], 'Close the cell over the transaction, then the transaction'],
   ]],
   ['Map mode', [
     [['~Drag'], 'Pan; the grabbed point stays under the cursor'],
@@ -35,7 +45,8 @@ const SECTIONS = [
     [['PgUp', 'PgDn'], 'Tilt'],
   ]],
   ['Fly', [
-    [['F', '~Fly button'], 'Enter or leave flight mode'],
+    [['~Fly button'], 'Fly the camera, a plane, a bird or a jet, or play Stack sats; while you fly the button is lit and lands'],
+    [['F'], 'Fly the camera: enter or leave flight mode'],
     [['~Mouse'], 'Look (drag when pointer lock is unavailable)'],
     [['W', 'A', 'S', 'D'], 'Fly; Shift for 4\u00d7'],
     [['E', 'Q'], 'Up and down'],
@@ -44,8 +55,7 @@ const SECTIONS = [
     [['I'], 'Inspect the cell at the crosshair'],
     [['Esc'], 'Back to map mode'],
   ]],
-  ['Fun', [
-    [['~Fun button'], 'Choose a plane, a bird or a jet; fly free or play Stack sats'],
+  ['Crafts', [
     [['T'], 'Take off from the centre of the view; T again lands in map mode'],
     [['C'], 'Next craft: plane, bird, jet (also in flight)'],
     [['Enter'], 'Stack sats: 60 s to follow coin trails and grab coins on the tallest columns, each worth its row\u2019s amount'],
@@ -71,11 +81,12 @@ function keyHtml(k) {
 
 /** touchFirst puts the touch gestures first (phones and tablets without a mouse). */
 export function createHelp(dialog, { touchFirst = false } = {}) {
-  // Touch-only devices have no plane mode (Fun), so its keys are left out there.
+  // Touch-only devices have no plane mode (Crafts), so its keys are left out there.
   const sections = SECTIONS.filter((s) => !(touchFirst && s[2] && s[2].flyOnly));
   const list = touchFirst ? [TOUCH, ...sections] : [...sections, TOUCH];
   // The Owners line appears once the site has owner data (setOwners).
   let owners = false;
+  const release = dialog.ownerDocument.documentElement.dataset.release;
   const html = () => list.map(([title, rows]) =>
     '<section><h3>' + title + '</h3><dl>' +
     rows.filter((r) => owners || !(r[2] && r[2].owners)).map(([keys, v]) => '<div><dt>' + keys.map(keyHtml).join('') + '</dt><dd>' + v + '</dd></div>').join('') +
@@ -89,7 +100,9 @@ export function createHelp(dialog, { touchFirst = false } = {}) {
     'Front to back: its amount, on the film\u2019s 2,072 rows, with the largest amounts farthest away. ' +
     'Height and colour measure the outputs still unspent at the current block. ' +
     'Your browser replays that state exactly from the change log, block by block.</p>' +
-    '<div class="help-grid">' + html() + '</div>';
+    '<div class="help-grid">' + html() + '</div>' +
+    // The release this tab's code came from (the online shell names it; a local run has none).
+    (release ? '<p class="help-release">Version ' + release + '</p>' : '');
   dialog.querySelector('[data-close]').addEventListener('click', () => dialog.close());
   dialog.addEventListener('click', (e) => {
     if (e.target === dialog) dialog.close();

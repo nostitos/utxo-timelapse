@@ -83,11 +83,12 @@ const ptr = (type, x, y, o = {}) => canvas.dispatchEvent(new PointerEvent(type, 
 // map looks straight down on the most recent 370,000 blocks, so the landscape fills the frame.
 const POSES = { close: { x: 845, y: 9, z: 214, yaw: -25, pitch: -16 }, low: { x: 700, y: 40, z: 260, yaw: -40, pitch: -8 },
   back: { x: 640, y: 30, z: -45, yaw: 180, pitch: -20 }, map: { x: 780, y: 225, z: 104, yaw: 0, pitch: -89 } };
-const frameImage = (w, h) => new Promise((resolve) => requestAnimationFrame(() => {
+// The view skips frames that would repeat the last one (render/idle.js), so a grab asks for one.
+const frameImage = (w, h) => new Promise((resolve) => { L.view.invalidate(); requestAnimationFrame(() => {
   const c = document.createElement('canvas'); c.width = w; c.height = h;
   const ctx = c.getContext('2d', { willReadFrequently: true }); ctx.imageSmoothingQuality = 'high';
   ctx.drawImage(canvas, 0, 0, w, h); resolve(c);
-}));
+}); });
 async function grid() {
   const d = (await frameImage(48, 27)).getContext('2d').getImageData(0, 0, 48, 27).data;
   const out = new Uint8Array(48 * 27 * 3);
@@ -123,6 +124,45 @@ const COLUMN_COUNT_HELPERS = readFileSync(join(here, 'column-count-browser.mjs')
 const INSPECTOR_STATES = readFileSync(join(here, 'inspector-state-browser.mjs'), 'utf8');
 
 const SHARE_CHECKS = readFileSync(join(here, 'share-browser.mjs'), 'utf8');
+
+// Recorded /api/landscape/tx answers (tests/fixtures/tx): a 1 -> 2 payment, the transaction that
+// spent its output, a 224 -> 270 CoinJoin, a 1,093-input sweep and the four transactions back from
+// the payment (follow-back.json), and a transaction paying OKX (exchange.json). The tx checks seed them.
+const TX_ANSWERS = ['payment', 'payment-spender', 'coinjoin', 'sweep-1093', 'follow-back', 'exchange'].map((n) => readFileSync(join(here, 'fixtures', 'tx', n + '.json'), 'utf8'));
+const TX_PRELUDE = 'const TX_FIXTURES = [' + TX_ANSWERS.join(',') + '];\n' +
+  'for (const a of TX_FIXTURES.flat()) L.tx.seed(a);\n' +
+  'const TX = { payment: TX_FIXTURES[0].txid, spender: TX_FIXTURES[1].txid, coinjoin: TX_FIXTURES[2].txid, sweep: TX_FIXTURES[3].txid, back: TX_FIXTURES[4].map((a) => a.txid), exchange: TX_FIXTURES[5].txid };\n';
+
+
+// Device balance (device-balance checks): Landscape at block 840,000 from the middle camera of the
+// November 2026 measurements, values read once the tiles, the columns and the scale stop changing.
+const DEVICE_BALANCE = String.raw`await idle(); await sleep(500);
+      const S = L.settings; const V = L.view; const T = V.terrain;
+      L.playback.pause(); L.follow.set(false);
+      await L.seek(inData(840000)); await idle();
+      const middle = L.controls.poseLookingAt({ x: 820, y: 0, z: 110 }, { distance: 30, yaw: 28, pitch: -30 });
+      const overview = L.controls.poseLookingAt({ x: 600, y: 0, z: 104 }, { distance: 700, yaw: 36, pitch: -31 });
+      const go = (p) => L.controls.setPose({ x: p.position.x, y: p.position.y, z: p.position.z, yaw: p.yaw, pitch: p.pitch });
+      const steady = async () => { let last = ''; let same = 0;
+        for (let i = 0; i < 160 && same < 8; i++) { await sleep(250);
+          const k = [T.stats.resident, T.stats.desired, T.stats.columns, T.stats.triangles, V.stats.height].join();
+          // Wanted tiles still loading (slow online) would otherwise pass for a steady view.
+          if (k === last && !L.replay.busy && !T.stats.missing) same++; else { same = 0; last = k; } }
+        V.invalidate(); await frame(); await frame(); };
+      const whaleShadow = () => T.meshes.heightfield.find((m) => m.name === 'TerrainHeightfieldWhaleShadow');
+      const stepped = () => T.meshes.heightfield.find((m) => m.name === 'TerrainHeightfieldStepped');
+      // quality null keeps the device's own (phone) settings. Each measurement comes from the
+      // overview, so tiles a finer setting split earlier (kept by the LOD's hysteresis) do not count.
+      const measure = async (quality, sets = {}) => {
+        if (quality) { S.setQuality(quality); S.setMany({ 'display.autoScale': false, ...sets }); }
+        go(overview); await steady();
+        go(middle);
+        await steady();
+        const m = whaleShadow();
+        return { tris: V.stats.triangles, columns: T.stats.columns, desired: T.stats.desired, height: V.stats.height,
+          whaleShadow: m ? m.castShadow && m.visible : null, steppedShadow: stepped()?.castShadow ?? null };
+      };`;
+
 
 const CHECKS = [
   {
@@ -463,7 +503,7 @@ const CHECKS = [
       L.controls.setPose({ x: Math.min(150, tip / 1000 - 40), y: 14, z: 120, yaw: -70, pitch: -14 }); await sleep(400); await idle();
       L.plane.setCraft('plane');
       L.sound.set(false);
-      const out = { funButton: !!document.querySelector('#timeline [data-act="fun"]') };
+      const out = { flyButton: !!document.querySelector('#timeline [data-act="fly"]') };
       key('KeyT', { key: 't' }); await sleep(50);
       out.modeAfterT = L.controls.mode;
       await takeoffDone();
@@ -555,7 +595,7 @@ const CHECKS = [
       out.afterLand = { mode: L.controls.mode, model: !!(L.plane.model && L.plane.model.visible), state: L.plane.state };
       return out;`,
     expect: (v) => [
-      ['Fun button in the timeline', v.funButton],
+      ['Fly button in the timeline', v.flyButton],
       ['T takes off (' + v.modeAfterT + ')', v.modeAfterT === 'plane' && v.tookOff],
       ['D banks before it turns: after 0.25 s, ' + v.bankFirst.bank.toFixed(1) + ' degrees of bank and ' + v.bankFirst.heading.toFixed(2) + ' of heading',
         v.bankFirst.bank > 5 && Math.abs(v.bankFirst.heading) < 1],
@@ -590,28 +630,34 @@ const CHECKS = [
     name: 'fly-button',
     shot: 'fly-button.png',
     script: `const btn = document.querySelector('#timeline [data-act="fly"]');
-      const fun = document.querySelector('#timeline [data-act="fun"]');
-      const out = { title: btn && btn.title, pressed0: btn && btn.getAttribute('aria-pressed'), fun: fun && { title: fun.title, popup: fun.getAttribute('aria-haspopup') } };
+      const out = { title: btn && btn.title, pressed0: btn && btn.getAttribute('aria-pressed'), popup: btn && btn.getAttribute('aria-haspopup'),
+        fun: !!document.querySelector('#timeline [data-act="fun"]') };
       key('KeyH', { key: 'h' }); await sleep(150);
       out.help = [...document.querySelectorAll('#help h3')].map((h) => h.textContent);
       L.ui.help.close(); await sleep(100);
       btn.click(); await sleep(150);
-      out.on = { mode: L.controls.mode, pressed: btn.getAttribute('aria-pressed'), crosshair: !document.getElementById('crosshair').hidden };
+      out.menu = { open: L.fun.open, plays: [...document.querySelectorAll('#fun [data-play]')].map((b) => b.dataset.play) };
+      document.querySelector('#fun [data-play="camera"]').click(); await sleep(150);
+      out.on = { mode: L.controls.mode, pressed: btn.getAttribute('aria-pressed'), crosshair: !document.getElementById('crosshair').hidden, open: L.fun.open };
       out.hashMode = new URLSearchParams(L.hash().slice(1)).get('mode');
       key('Escape', { key: 'Escape' }); await sleep(150);
       out.esc = { mode: L.controls.mode, pressed: btn.getAttribute('aria-pressed') };
       key('KeyF', { key: 'f' }); await sleep(150);
       out.f = { mode: L.controls.mode, pressed: btn.getAttribute('aria-pressed') };
+      btn.click(); await sleep(150);
+      out.land = { mode: L.controls.mode, pressed: btn.getAttribute('aria-pressed'), open: L.fun.open };
       out.frameError = L.frameError || null;
       return out;`,
     expect: (v) => [
-      ['the Fly button says what it does (' + v.title + ')', /^Fly: mouse to look, W A S D to move \(F\)$/.test(v.title || '') && v.pressed0 === 'false'],
-      ['clicking Fly enters flight mode, shown pressed, with the crosshair', v.on.mode === 'flight' && v.on.pressed === 'true' && v.on.crosshair],
+      ['one Fly button, which says what its menu holds (' + v.title + ')',
+        /^Fly: the camera, a plane, a bird or a jet, and Stack sats/.test(v.title || '') && v.pressed0 === 'false' && v.popup === 'true' && !v.fun],
+      ['Fly opens the menu: Free flight, Stack sats, Camera (' + v.menu.plays.join(', ') + ')', v.menu.open && v.menu.plays.join(' ') === 'free stack-sats camera'],
+      ['Camera closes the menu and enters flight mode, the button lit, with the crosshair', v.on.mode === 'flight' && v.on.pressed === 'true' && v.on.crosshair && !v.on.open],
       ['links made in flight mode keep it (mode=' + v.hashMode + ')', v.hashMode === 'flight'],
       ['Esc returns to map mode and releases the button', v.esc.mode === 'map' && v.esc.pressed === 'false'],
       ['F enters the same mode and presses the button', v.f.mode === 'flight' && v.f.pressed === 'true'],
-      ['a Fun button opens a menu (' + (v.fun && v.fun.title) + ')', !!v.fun && /^Fun: fly a plane, bird or jet/.test(v.fun.title) && v.fun.popup === 'true'],
-      ['help has Fly and Fun sections (' + v.help.join(', ') + ')', v.help.includes('Fly') && v.help.includes('Fun') && !v.help.includes('Plane')],
+      ['the lit Fly button lands without opening the menu', v.land.mode === 'map' && v.land.pressed === 'false' && !v.land.open],
+      ['help has Fly and Crafts sections (' + v.help.join(', ') + ')', v.help.includes('Fly') && v.help.includes('Crafts') && !v.help.includes('Fun')],
       ['no frame errors', v.frameError === null],
     ],
   },
@@ -702,7 +748,7 @@ const CHECKS = [
       await L.seek(inData(314000)); await idle();
       L.controls.setPose({ x: Math.min(150, tip / 1000 - 40), y: 14, z: 120, yaw: -70, pitch: -14 }); await sleep(400); await idle();
       const out = {};
-      document.querySelector('#timeline [data-act="fun"]').click(); await sleep(150);
+      document.querySelector('#timeline [data-act="fly"]').click(); await sleep(150);
       out.menu = { open: L.fun.open, crafts: [...document.querySelectorAll('#fun [data-craft]')].map((b) => b.dataset.craft + '=' + b.getAttribute('aria-pressed')),
         best: document.querySelector('#fun [data-play="stack-sats"] .pl-meta').textContent };
       document.querySelector('#fun [data-craft="bird"]').click(); await sleep(100);
@@ -761,7 +807,9 @@ const CHECKS = [
       document.querySelector('#fun').hidden = true;
       document.querySelector('#funcard [data-card="again"]').click(); await sleep(150);
       out.again = { active: L.plane.game.active, score: L.plane.game.state.score, card: L.fun.card, mode: L.controls.mode };
-      document.querySelector('#timeline [data-act="fun"]').click(); await sleep(150);
+      document.querySelector('#timeline [data-act="fly"]').click(); await sleep(150);
+      out.landed = { open: L.fun.open, mode: L.controls.mode, active: L.plane.game.active };
+      document.querySelector('#timeline [data-act="fly"]').click(); await sleep(150);
       out.menuInFlight = { open: L.fun.open, mode: L.controls.mode, active: L.plane.game.active,
         best: document.querySelector('#fun [data-play="stack-sats"] .pl-meta').textContent };
       L.fun.toggle();
@@ -792,7 +840,8 @@ const CHECKS = [
       ['the end card shows the stack and the new best, the craft flies on (' + v.card.text + ')',
         v.card.open && !v.card.active && v.card.mode === 'plane' && v.card.flying && /^Stack sats \u00b7 JetStacked /.test(v.card.text) && /New best with the Jet/.test(v.card.text) && !!v.card.best && v.card.best.sats > 0],
       ['Again restarts from zero', v.again.active && v.again.score === 0 && !v.again.card && v.again.mode === 'plane'],
-      ['the Fun button lands first and the menu shows the best', v.menuInFlight.open && v.menuInFlight.mode === 'map' && !v.menuInFlight.active && /^Best /.test(v.menuInFlight.best)],
+      ['the lit Fly button lands and ends the run; the next click opens the menu with the best',
+        !v.landed.open && v.landed.mode === 'map' && !v.landed.active && v.menuInFlight.open && v.menuInFlight.mode === 'map' && /^Best /.test(v.menuInFlight.best)],
       ['Enter does nothing in map mode', v.enterInMap === 'map'],
       ['Land returns to map mode, card closed, coins gone', v.land.mode === 'map' && !v.land.card && v.land.coins === 0 && !v.land.model],
       ['no frame errors', v.frameError === null],
@@ -1084,6 +1133,8 @@ const CHECKS = [
   {
     name: 'owners',
     shot: 'owners.png',
+    // Pixel counts assume High; an online first visit starts at Balanced (ui/online.js).
+    query: 'startup=high',
     timeout: 120000,
     // The owner layer, when the server has owner data (serve.mjs --owners, or the Worker's
     // /owners/index.json); without it the check only confirms the Owners button stays hidden.
@@ -1310,6 +1361,8 @@ const CHECKS = [
   {
     name: 'owners-flat',
     shot: 'owners-flat.png',
+    // Pixel counts assume High; an online first visit starts at Balanced (ui/online.js).
+    query: 'startup=high',
     timeout: 180000,
     // Flatten the rest (owners.flat), when the server has owner data: heights and columns count
     // only the lit owner, every other cell keeps its colour, flat and dimmed, and near the camera
@@ -1429,6 +1482,272 @@ const CHECKS = [
       ['hidden and flat differ (mean RGB difference ' + v.hideDiffers + ')', v.hideDiffers > 1],
       ['near the camera the flat rest keeps its terrain where columns stand: ' + v.columns + ' columns, ' + Math.round(v.kept * 100) + '% of ' + v.blue + ' blue pixels kept', v.columns > 0 && v.blue > 1000 && v.kept > 0.55],
       ['turning it off restores the dimmed view (difference ' + v.restored + ')', v.restored < 3],
+    ],
+  },
+  {
+    // ui/tx.js with recorded answers (tests/fixtures/tx), so no lookup reaches the network.
+    name: 'tx',
+    timeout: 180000,
+    shot: 'tx.png',
+    script: TX_PRELUDE + `await idle(); await sleep(500); L.playback.pause();
+      const out = { tip: L.manifest.tip };
+      if (tip < 974359) return { ...out, skipped: true };
+      const { Vector3 } = await import('three');
+      // Framed points on the canvas and clear of the card: the bridge, and the share of the rest.
+      const framing = () => {
+        const f = L.tx.framed(), c = canvas.getBoundingClientRect(), k = document.getElementById('inspector').getBoundingClientRect();
+        const at = ([x, y, z]) => { const v = new Vector3(x, y, z).project(L.view.camera); return [c.left + (v.x + 1) / 2 * c.width, c.top + (1 - v.y) / 2 * c.height, v.z]; };
+        const free = ([x, y, z]) => z < 1 && x >= c.left && x <= c.right && y >= c.top && y <= c.bottom && !(x >= k.left && x <= k.right && y >= k.top && y <= k.bottom);
+        const pts = f.points.map(at);
+        return { bridge: f.bridge.map(at).every(free), share: Math.round(pts.filter(free).length / pts.length * 1000) / 1000, n: pts.length };
+      };
+      await L.tx.open(TX.coinjoin); await idle(); await sleep(1200);
+      const s = L.tx.state;
+      out.coinjoin = { ribbons: s.ribbons, vertices: s.vertices, block: L.replay.block, card: s.cardShown,
+        title: document.querySelector('#inspector .tx-card h2')?.textContent, hash: location.hash.includes('tx=' + TX.coinjoin), framing: framing(),
+        rows: document.querySelectorAll('#inspector .tx-card tr[data-r]').length, stub: /grey dashed line/.test(document.querySelector('#inspector').textContent) && document.querySelector('.tx-stub-tag')?.textContent === '82 inputs \u00b7 age unknown' };
+      // Nothing is drawn before the transaction's block; the card offers to go there.
+      await L.seek(L.replay.block - 1); await idle(); await sleep(900);
+      out.before = { vertices: L.tx.state.vertices, go: !!document.querySelector('#inspector [data-tx-go]') };
+      document.querySelector('#inspector [data-tx-go]')?.click(); await sleep(300); await idle(); await sleep(900);
+      out.back = { block: L.replay.block, vertices: L.tx.state.vertices };
+      await L.tx.open(TX.sweep); await idle(); await sleep(1200);
+      out.sweep = { ribbons: L.tx.state.ribbons, framing: framing() };
+      // Esc closes it; the block field opens one; a link opens one.
+      window.dispatchEvent(new KeyboardEvent('keydown', { code: 'Escape', key: 'Escape', bubbles: true }));
+      await sleep(600);
+      out.closed = { txid: L.tx.state.txid, vertices: L.tx.state.vertices, card: L.tx.state.cardShown, hidden: document.getElementById('inspector').hidden, hash: location.hash.includes('tx=') };
+      const bi = document.querySelector('.tl-block'); bi.focus(); bi.value = TX.payment.toUpperCase(); bi.dispatchEvent(new Event('change', { bubbles: true }));
+      for (let t = 0; t < 100 && L.tx.state.txid !== TX.payment; t++) await sleep(100);
+      await idle(); await sleep(900);
+      out.field = { txid: L.tx.state.txid, block: L.replay.block, framing: framing() };
+      location.hash = '#tx=' + TX.coinjoin;
+      for (let t = 0; t < 150 && L.tx.state.txid !== TX.coinjoin; t++) await sleep(100);
+      await idle(); await sleep(900);
+      out.link = { txid: L.tx.state.txid, block: L.replay.block, playing: L.playback.state.playing };
+      // A transaction no answer covers: the lookup fails (no explorer locally, none such online) and nothing is drawn.
+      await L.tx.open('ff'.repeat(32));
+      out.missing = { failure: !!L.tx.state.failure, vertices: L.tx.state.vertices, card: L.tx.state.cardShown };
+      await L.tx.open(TX.coinjoin); await idle(); await sleep(1500);
+      out.frameError = L.frameError || null;
+      return out;`,
+    expect: (v) => v.skipped ? [['dataset tip ' + v.tip + ' is before the recorded transactions; skipped', true]] : [
+      ['the CoinJoin draws 73 input and 28 output ribbons and its 82 unplaced inputs on one labelled line (' + JSON.stringify(v.coinjoin.ribbons) + ')',
+        v.coinjoin.ribbons.in === 73 && v.coinjoin.ribbons.out === 28 && v.coinjoin.ribbons.rest === 82 && v.coinjoin.vertices > 1000 && v.coinjoin.stub],
+      ['it opens at its block with its card and link (' + v.coinjoin.block + ', "' + v.coinjoin.title + '")', v.coinjoin.block === 974290 && v.coinjoin.card && v.coinjoin.title === 'Block 974,290' && v.coinjoin.hash],
+      ['the card lists rows tied to ribbons (' + v.coinjoin.rows + ')', v.coinjoin.rows >= 20],
+      ['the bridge and ' + Math.round(v.coinjoin.framing.share * 100) + '% of ' + v.coinjoin.framing.n + ' framed points show beside the card', v.coinjoin.framing.bridge && v.coinjoin.framing.share >= 0.95],
+      ['nothing is drawn a block earlier, and the card offers its block', v.before.vertices === 0 && v.before.go],
+      ['Go to block returns and draws it again', v.back.block === 974290 && v.back.vertices > 1000],
+      ['the 1,093-input sweep keeps at most 300 ribbons a side (' + JSON.stringify(v.sweep.ribbons) + ')', v.sweep.ribbons.in <= 300 && v.sweep.ribbons.in >= 200 && v.sweep.ribbons.rest === 6],
+      ['the sweep frames its bridge and ' + Math.round(v.sweep.framing.share * 100) + '% of its framed points', v.sweep.framing.bridge && v.sweep.framing.share >= 0.9],
+      ['Esc closes it: no ribbons, no card, no tx in the address', !v.closed.txid && v.closed.vertices === 0 && !v.closed.card && v.closed.hidden && !v.closed.hash],
+      ['a txid typed in the block field opens it at its block, framed (' + Math.round(v.field.framing.share * 100) + '%)', v.field.txid && v.field.block === 974300 && v.field.framing.bridge && v.field.framing.share >= 0.95],
+      ['a #tx= link opens it paused at its block', v.link.txid && v.link.block === 974290 && !v.link.playing],
+      ['a failed lookup draws nothing and says so', v.missing.failure && v.missing.vertices === 0 && v.missing.card],
+      ['no frame errors', !v.frameError],
+    ],
+  },
+  {
+    name: 'tx-looks',
+    timeout: 300000,
+    shot: 'tx-looks.png',
+    script: TX_PRELUDE + `await idle(); await sleep(500); L.playback.pause();
+      if (tip < 974290) return { skipped: true, tip };
+      const S = L.settings, out = { looks: {}, quality: {} };
+      await L.tx.open(TX.coinjoin); await idle(); await sleep(1200);
+      const group = L.view.scene.getObjectByName('TxRibbons');
+      // Pixels the ribbons change: the frame with them against the same frame without them.
+      async function seen() {
+        const a = (await frameImage(640, 360)).getContext('2d').getImageData(0, 0, 640, 360).data;
+        group.visible = false;
+        const b = (await frameImage(640, 360)).getContext('2d').getImageData(0, 0, 640, 360).data;
+        group.visible = true;
+        let n = 0;
+        for (let i = 0; i < a.length; i += 4) if (Math.abs(a[i] - b[i]) + Math.abs(a[i + 1] - b[i + 1]) + Math.abs(a[i + 2] - b[i + 2]) > 90) n++;
+        return n;
+      }
+      for (const look of S.looks) {
+        S.setLook(look);
+        await settled(1200);
+        await sleep(700);
+        out.looks[look] = await seen();
+        out.shots = (out.shots || 0) + 1;
+      }
+      S.setLook('Landscape');
+      for (const q of ['Performance', 'Extreme']) {
+        S.applyPreset(q); await settled(1500); await sleep(700);
+        out.quality[q] = { px: await seen(), frameError: L.frameError || null };
+      }
+      S.applyPreset('High');
+      return out;`,
+    expect: (v) => v.skipped ? [['dataset tip ' + v.tip + ' is before the recorded transactions; skipped', true]] : [
+      ...Object.entries(v.looks).map(([look, px]) => [look + ': the ribbons stand out from the terrain at ' + px + ' pixels of 230,400', px >= 4000]),
+      ...Object.entries(v.quality).map(([q, r]) => [q + ': drawn without frame errors (' + r.px + ' pixels)', r.px >= 4000 && !r.frameError]),
+    ],
+  },
+  {
+    name: 'tx-hops',
+    timeout: 180000,
+    shot: 'tx-hops.png',
+    script: TX_PRELUDE + `await idle(); await sleep(500); L.playback.pause();
+      if (tip < 974359) return { skipped: true, tip };
+      const out = {};
+      const card = () => document.querySelector('#inspector .tx-card');
+      await L.tx.open(TX.payment); await idle(); await sleep(900);
+      // tx → on the output its spender spent, then ← tx back along the same coin.
+      card().querySelector('[data-tx-open="' + TX.spender + '"]').click();
+      for (let t = 0; t < 100 && L.tx.state.txid !== TX.spender; t++) await sleep(100);
+      await idle(); await sleep(900);
+      const marked = card().querySelector('tr.tx-marked');
+      out.forward = { txid: L.tx.state.txid, block: L.replay.block, trail: L.tx.state.trail, marked: marked ? marked.querySelector('[data-tx-open]')?.dataset.txOpen : null, first: card().querySelector('tbody tr') === marked };
+      marked.querySelector('[data-tx-open]').click();
+      for (let t = 0; t < 100 && L.tx.state.txid !== TX.payment; t++) await sleep(100);
+      await idle(); await sleep(900);
+      out.back = { txid: L.tx.state.txid, block: L.replay.block, trail: L.tx.state.trail, note: /dim trail/.test(card().textContent) };
+      // A row lights its ribbon; a ribbon under the pointer lights its row.
+      const row = card().querySelector('tr[data-r]');
+      row.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
+      await sleep(150);
+      out.rowLights = L.tx.state.highlighted === Number(row.dataset.r);
+      card().dispatchEvent(new PointerEvent('pointerleave'));
+      await sleep(150);
+      const id = Number(card().querySelector('tbody tr[data-r]:not(.tx-marked)')?.dataset.r ?? row.dataset.r);
+      const p = L.tx.screenPoint(id);
+      canvas.dispatchEvent(new PointerEvent('pointermove', { clientX: p.x, clientY: p.y, bubbles: true }));
+      await sleep(300);
+      out.ribbonLights = { want: id, lit: L.tx.state.highlighted, hot: !!card().querySelector('tr.tx-hot[data-r="' + id + '"]') };
+      canvas.dispatchEvent(new PointerEvent('pointerleave'));
+      await sleep(200);
+      out.cleared = L.tx.state.highlighted;
+      // The card's share button opens the dialog on the transaction.
+      card().querySelector('[data-tx-share]').click();
+      await sleep(300);
+      const dialog = document.getElementById('share');
+      out.share = { open: dialog.open, tx: dialog.querySelector('[value="tx"]').checked, link: dialog.querySelector('textarea').value };
+      dialog.querySelector('[data-close]').click();
+      await sleep(200);
+      // A cell clicked under the ribbons takes the panel; closing it brings the transaction back.
+      const found = await findCell();
+      out.cell = { found: !!found };
+      if (found) {
+        out.cell.trace = document.querySelectorAll('#inspector [data-trace]').length;
+        out.cell.cardHidden = !L.tx.state.cardShown;
+        document.querySelector('#inspector [data-close]').click();
+        await sleep(300);
+        out.cell.cardBack = L.tx.state.cardShown && L.tx.state.txid === TX.payment;
+      }
+      out.frameError = L.frameError || null;
+      return out;`,
+    expect: (v) => v.skipped ? [['dataset tip ' + v.tip + ' is before the recorded transactions; skipped', true]] : [
+      ['tx → opens the spender at its block with the payment as a trail', v.forward.txid && v.forward.block === 974359 && v.forward.trail.length === 1],
+      ['the coin followed is marked and listed first', v.forward.marked && v.forward.first],
+      ['← tx goes back along that coin; the trail keeps the spender', v.back.block === 974300 && v.back.trail.length === 1 && v.back.trail[0] === v.forward.txid && v.back.note],
+      ['a row lights its ribbon', v.rowLights],
+      ['a ribbon under the pointer lights it and its row (' + JSON.stringify(v.ribbonLights) + ')', v.ribbonLights.lit === v.ribbonLights.want && v.ribbonLights.hot],
+      ['leaving the canvas clears the light', v.cleared === -1],
+      ['the card shares the transaction, paused', v.share.open && v.share.tx && /[#&]tx=[0-9a-f]{64}/.test(v.share.link) && !/play=1/.test(v.share.link)],
+      ...(v.cell.found ? [
+        ['a cell opened over the transaction takes the panel and offers Trace (' + v.cell.trace + ' buttons)', v.cell.cardHidden && v.cell.trace > 0],
+        ['closing the cell brings the transaction back', v.cell.cardBack],
+      ] : [['no explorer to inspect a cell; the inspector half is skipped', true]]),
+      ['no frame errors', !v.frameError],
+    ],
+  },
+  {
+    // Phase 3 of the transaction view: the pulse, hollow spent outputs and Follow a coin, on
+    // recorded answers (tests/fixtures/tx/follow-back.json: four 1 -> 2 transactions, each
+    // spending the larger output of the one before).
+    name: 'tx-follow',
+    timeout: 180000,
+    shot: 'tx-follow.png',
+    script: TX_PRELUDE + `await idle(); await sleep(500); L.playback.pause();
+      if (tip < 974359) return { skipped: true, tip };
+      const out = {};
+      const card = () => document.querySelector('#inspector .tx-card');
+      await L.tx.open(TX.payment);
+      out.pulse = { opened: L.tx.state.pulsing };
+      await sleep(2800); await sleep(200);
+      out.pulse.done = !L.tx.state.pulsing;
+      // Once the pulse is over a parked view stops drawing (render/idle.js).
+      let idleSeen = false;
+      for (let t = 0; t < 40 && !idleSeen; t++) { await sleep(100); idleSeen = L.view.stats.idle; }
+      out.pulse.idle = idleSeen;
+      card().querySelector('[data-tx-pulse]').click();
+      await sleep(150);
+      out.pulse.replay = L.tx.state.pulsing;
+      // Follow back three transactions, then stop.
+      card().querySelector('[data-tx-follow="back"]').click();
+      await sleep(100);
+      out.following = { on: L.tx.state.following, stopButton: !!card().querySelector('[data-tx-stop]') };
+      const want = TX.back[2];
+      for (let t = 0; t < 300 && L.tx.state.txid !== want; t++) await sleep(100);
+      out.following.reached = L.tx.state.txid === want;
+      out.following.block = L.replay.block;
+      out.following.trail = L.tx.state.trail.slice();
+      out.following.marked = !!card().querySelector('tr.tx-marked');
+      card().querySelector('[data-tx-stop]')?.click();
+      await sleep(3500);
+      // A hop already on its way may still land; nothing follows it.
+      out.following.stopped = { on: L.tx.state.following, inChain: TX.back.slice(2).includes(L.tx.state.txid) };
+      // Hollow: at a block past both spends the payment's outputs are hollow.
+      await L.tx.open(TX.payment, { block: 974600 }); await idle(); await sleep(1200);
+      out.hollow = { block: L.replay.block, ribbons: L.tx.state.ribbons, note: /ribbons are hollow/.test(card().textContent) };
+      await L.seek(974300); await idle(); await sleep(1200);
+      out.notHollow = L.tx.state.ribbons.hollow;
+      out.frameError = L.frameError || null;
+      return out;`,
+    expect: (v) => v.skipped ? [['dataset tip ' + v.tip + ' is before the recorded transactions; skipped', true]] : [
+      ['a pulse runs when a transaction opens and ends', v.pulse.opened && v.pulse.done],
+      ['after the pulse the parked view stops drawing', v.pulse.idle],
+      ['Replay the flow runs it again', v.pulse.replay],
+      ['Follow back runs and offers Stop', v.following.on === 'back' && v.following.stopButton],
+      ['it walks three transactions back on its own (' + v.following.trail.length + ' in the trail, block ' + v.following.block + ')',
+        v.following.reached && v.following.block === 974192 && v.following.trail.length === 3 && v.following.marked],
+      ['Stop ends it where it is', v.following.stopped.on === null && v.following.stopped.inChain],
+      ['outputs spent by the block shown are hollow (' + JSON.stringify(v.hollow.ribbons) + ')', v.hollow.block === 974600 && v.hollow.ribbons.hollow === 2 && v.hollow.note],
+      ['at the transaction\u2019s own block none are', v.notHollow === 0],
+      ['no frame errors', !v.frameError],
+    ],
+  },
+  {
+    // Phase 4: exchange names from the owner data (replay/owners.js entitiesOf) on a recorded
+    // transaction that pays OKX (tests/fixtures/tx/exchange.json). Without owner data it only
+    // confirms the card offers no lookup.
+    name: 'tx-owners',
+    timeout: 180000,
+    shot: 'tx-owners.png',
+    script: TX_PRELUDE + `await idle(); await sleep(500); L.playback.pause();
+      const card = () => document.querySelector('#inspector .tx-card');
+      for (let t = 0; t < 100 && !L.owners.manifest; t++) await sleep(100);
+      await L.tx.open(TX.exchange); await idle(); await sleep(900);
+      const out = { data: !!L.owners.manifest, button: !!card().querySelector('[data-tx-owners]') };
+      if (!out.data || L.owners.manifest.tip < 974263) return out;
+      const before = L.tx.state.vertices;
+      card().querySelector('[data-tx-owners]').click();
+      for (let t = 0; t < 600 && !card().querySelector('.tx-owners'); t++) await sleep(100);
+      out.summary = card().querySelector('.tx-owners')?.textContent || card().textContent.slice(0, 300);
+      out.tags = [...card().querySelectorAll('.tx-owner')].map((e) => e.textContent);
+      out.stretches = L.tx.state.vertices - before;
+      card().querySelector('[data-tx-light="okx"]')?.click();
+      await sleep(800);
+      out.lit = L.owners.visible.slice();
+      // With the Owners view lit, a transaction's coins are looked up as it opens.
+      await L.tx.open(TX.payment); await idle();
+      for (let t = 0; t < 100 && !/known exchange addresses through/.test(card().textContent); t++) await sleep(100);
+      out.auto = /No coin of this transaction pays/.test(card().textContent);
+      L.owners.set([]);
+      await sleep(500);
+      out.frameError = L.frameError || null;
+      return out;`,
+    expect: (v) => !v.data ? [['no owner data: the card offers no exchange lookup', !v.button]] : [
+      ['the card offers to look for exchanges', v.button],
+      ['it finds OKX on one input and one output (' + v.summary + ')', /OKX/.test(v.summary) && /1 input, 1 output/.test(v.summary)],
+      ['the rows name OKX (' + v.tags.join(', ') + ')', v.tags.length === 2 && v.tags.every((t) => t === 'OKX')],
+      ['the ribbons take its colour next to its coins (' + v.stretches + ' vertices)', v.stretches > 0],
+      ['Light lights OKX in the Owners view', v.lit.includes('okx')],
+      ['with the Owners view lit, a transaction opens with its coins looked up', v.auto],
+      ['no frame errors', !v.frameError],
     ],
   },
   {
@@ -1820,13 +2139,13 @@ const CHECKS = [
       S.setMany({ 'display.autoScale': false, 'camera.fov': 70, 'amp.exaggeration': 16.1 });
       const POSE = { x: 991.128, y: 34.356, z: 166.546, yaw: 60.08, pitch: -16.77 };
       // A 700 x 400 crop of the landscape (1600 x 900 frame) in the frame that drew it.
-      const crop = () => new Promise((resolve) => requestAnimationFrame(() => {
+      const crop = () => new Promise((resolve) => { L.view.invalidate(); requestAnimationFrame(() => {
         const k = canvas.width / 1600; const w = Math.round(700 * k); const h = Math.round(400 * k);
         const c = document.createElement('canvas'); c.width = w; c.height = h;
         const ctx = c.getContext('2d', { willReadFrequently: true });
         ctx.drawImage(canvas, Math.round(420 * k), Math.round(380 * k), w, h, 0, 0, w, h);
         resolve({ w, h, c, d: ctx.getImageData(0, 0, w, h).data });
-      }));
+      }); });
       const gray = ({ w, h, d }) => { const g = new Float32Array(w * h); for (let i = 0; i < w * h; i++) g[i] = 0.299 * d[i * 4] + 0.587 * d[i * 4 + 1] + 0.114 * d[i * 4 + 2]; return g; };
       const aoNoise = (withAO, withoutAO) => { const { w, h } = withAO; const a = gray(withAO); const b = gray(withoutAO);
         const d = new Float32Array(w * h); for (let i = 0; i < d.length; i++) d[i] = a[i] - b[i];
@@ -1952,6 +2271,184 @@ const CHECKS = [
         v.backend !== 'webgpu' || (v.volumetric.on && v.volumetric.diff < 3)],
       ['other looks keep the 6,000-unit far plane (' + v.otherFar + ')', v.otherFar === 6000],
       ['no frame errors', v.frameError === null],
+    ],
+  },
+  {
+    // Detail follows the rendered pixels and Balanced keeps the whale rows out of the shadow maps
+    // (November 2026). At block 840,000 in the middle view, Balanced drew 38.6M triangles a frame,
+    // 7.2M of them whale-row cells redrawn by each shadow cascade; at half resolution it still
+    // drew 139,000 columns.
+    name: 'device-balance',
+    viewport: { width: 1440, height: 900, dpr: 2 },
+    timeout: 180000,
+    script: DEVICE_BALANCE + `
+      const out = { backend: L.view.backend };
+      S.setLook('Landscape');
+      out.high = await measure('High');
+      out.balanced = await measure('Balanced');
+      out.half = await measure('Balanced', { 'display.scale': 0.5 });
+      out.double = await measure('Balanced', { 'display.scale': 2 });
+      S.reset('display.scale'); S.setQuality('High');
+      out.frameError = L.frameError || null;
+      return out;`,
+    expect: (v) => [
+      ['Balanced draws at most 21M triangles a frame in the middle view (' + (v.balanced.tris / 1e6).toFixed(2) + 'M; High ' + (v.high.tris / 1e6).toFixed(2) + 'M)',
+        v.backend !== 'webgpu' || v.balanced.tris <= 21e6],
+      ['the whale rows cast shadows at High and not at Balanced, from the smooth surface (the stepped mesh casts none)',
+        v.high.whaleShadow === true && v.balanced.whaleShadow === false && v.high.steppedShadow === false],
+      ['at half resolution Balanced draws at most 32,000 columns and wants at most 52 tiles (' + v.half.columns + ', ' + v.half.desired + ', buffer ' + v.half.height + ' px)',
+        v.half.height === 900 && v.half.columns <= 32000 && v.half.desired <= 52],
+      ['supersampling adds no columns (' + v.double.columns + ' at scale 2, ' + v.balanced.columns + ' at 1)',
+        v.double.height > v.balanced.height && Math.abs(v.double.columns - v.balanced.columns) <= 0.02 * v.balanced.columns],
+      ['no frame errors', v.frameError === null],
+    ],
+  },
+  {
+    name: 'device-balance-phone',
+    mobile: { width: 390, height: 844, dpr: 3 },
+    query: 'startup=adaptive',
+    timeout: 120000,
+    script: DEVICE_BALANCE + `
+      const out = { startup: L.startup ? L.startup.preset : null, quality: S.quality, scaleMax: S.get('display.scaleMax'),
+        tiles: S.get('geo.tileBudget'), atlasMiB: Math.round(L.view.terrain.stats.atlasBytes / 1048576 * 100) / 100 };
+      out.middle = await measure(null);
+      out.frameError = L.frameError || null;
+      return out;`,
+    expect: (v) => [
+      ['a phone starts at Performance with 64 tiles and renders at most 0.65 of its 3x screen (buffer height ' + v.middle.height + ')',
+        v.startup === 'Performance' && v.quality === 'Performance' && v.tiles === 64 && v.scaleMax === 0.65 && v.middle.height <= 1646],
+      ['tile memory at most 82 MiB (' + v.atlasMiB + ')', v.atlasMiB <= 82],
+      ['the middle view draws at most 34,000 columns (' + v.middle.columns + ')', v.middle.columns <= 34000],
+      ['no frame errors', v.frameError === null],
+    ],
+  },
+  {
+    // Column horizon (November 2026): beyond the columns, cards reach to cells 2 px wide (2.6 at
+    // Balanced) so the end of the columns no longer shows as a line, and only cells that can show are
+    // listed. The cameras of that work: a, c and e, set above the 95th percentile of the terrain ahead.
+    // Triangles on master before it: Balanced 26.76M, 25.16M, 15.43M; High 81.05M, 53.37M, 55.34M.
+    name: 'column-horizon',
+    viewport: { width: 1600, height: 900, dpr: 2 },
+    timeout: 240000,
+    script: DEVICE_BALANCE + `
+      const HORIZON = { a: [700, 150, 60, -8, 3], c: [500, 120, 110, -10, 5], e: [840, 110, 28, -30, 12] };
+      const fwd = (yaw) => [-Math.sin(yaw * Math.PI / 180), -Math.cos(yaw * Math.PI / 180)];
+      async function place(x, z, yaw, pitch, above) {
+        L.controls.setPose({ x, y: 60, z, yaw, pitch: -60 }); await steady();
+        const f = fwd(yaw); const hs = [];
+        for (let d = 0; d <= 40; d += 0.5) for (let s = -15; s <= 15; s += 1.5) hs.push(V.heightAt(x + f[0] * d - f[1] * s, z + f[1] * d + f[0] * s) || 0);
+        hs.sort((p, q) => p - q);
+        L.controls.setPose({ x, y: hs[Math.floor(hs.length * 0.95)] + above, z, yaw, pitch }); await steady();
+      }
+      S.setLook('Landscape');
+      const out = {};
+      for (const q of ['Balanced', 'High']) {
+        S.setQuality(q); S.setMany({ 'display.autoScale': false });
+        for (const [name, p] of Object.entries(HORIZON)) {
+          await place(...p);
+          out[q + ' ' + name] = { tris: V.stats.triangles, cards: T.stats.cards, columnReach: T.stats.columnRadius * 0.064, cardReach: T.stats.cardRadius * 0.064 };
+        }
+      }
+      // The founder's view (November 2026): 55 units up near the tip, looking 45 degrees down.
+      // Nothing under the cards cast shadows then, so at dusk the circle they fill stayed unshaded
+      // while the land beyond shaded itself: a bright circle that moved with the camera. The
+      // surface hidden under the cards casts for them now. Rows of a 6 x 6 grid: how much darker
+      // each gets with shadows on (unshaded, the two nearest rows darkened by 0.2 to 0.3 of the far ones).
+      const rows = () => new Promise((resolve) => { V.invalidate(); requestAnimationFrame(() => requestAnimationFrame(() => {
+        const c = document.createElement('canvas'); c.width = 6; c.height = 6; const g = c.getContext('2d', { willReadFrequently: true });
+        g.drawImage(canvas, 0, 0, 6, 6); const d = g.getImageData(0, 0, 6, 6).data; const r = [];
+        for (let y = 0; y < 6; y++) { let s = 0; for (let x = 0; x < 6; x++) { const i = (y * 6 + x) * 4; s += 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]; } r.push(s / 6); }
+        resolve(r); })); });
+      S.setQuality('High'); S.setMany({ 'display.autoScale': false });
+      await L.seek(inData(973265)); await idle();
+      L.controls.setPose({ x: 958.924, y: 54.626, z: 150.858, yaw: 74.09, pitch: -44.76 }); await steady();
+      const lit = await rows(); const cards = T.stats.cards;
+      // The cards are centred toward the point looked at, not on the ground under the camera:
+      // how far inside their edge the centre of the screen lies (world units; negative = outside).
+      const hit = V.pick(canvas.clientWidth / 2, canvas.clientHeight / 2); const cam = V.camera.position;
+      const ahead = T.stats.cardAhead; const yawR = 74.09 * Math.PI / 180;
+      const fx = cam.x - Math.sin(yawR) * ahead, fz = cam.z - Math.cos(yawR) * ahead;
+      out.gaze = { ahead: Math.round(ahead * 10) / 10, radius: Math.round(T.stats.cardRadius * 6.4) / 100,
+        inside: hit ? Math.round((T.stats.cardRadius * 0.064 - Math.hypot(hit.x - fx, hit.z - fz)) * 10) / 10 : null };
+      S.set('light.shadows', false); await steady();
+      const unlit = await rows(); S.reset('light.shadows'); await steady();
+      out.shade = { cards, drop: unlit.map((u, i) => Math.round((u - lit[i]) * 10) / 10) };
+      out.frameError = L.frameError || null;
+      return out;`,
+    expect: (v) => {
+      const before = { 'Balanced a': 26.76e6, 'Balanced c': 25.16e6, 'Balanced e': 15.43e6, 'High a': 81.05e6, 'High c': 53.37e6, 'High e': 55.34e6 };
+      const rows = Object.keys(before).map((k) => [k, v[k]]);
+      const f = (n) => (n / 1e6).toFixed(2) + 'M';
+      const far = (v.shade.drop[0] + v.shade.drop[1] + v.shade.drop[2]) / 3;
+      // The surface under the cards is drawn once more into each shadow cascade.
+      const allow = (k) => (k.startsWith('Balanced') ? 1.05 : 1);
+      return [
+        ...rows.map(([k, r]) => ['cards reach ' + r.cardReach.toFixed(1) + ' units at ' + k + ', past the columns at ' + r.columnReach.toFixed(1) + ' (' + r.cards + ' cards)',
+          r.cards > 50000 && r.cardReach >= (k.startsWith('High') ? 55 : 40) && r.cardReach > 1.5 * r.columnReach]),
+        ...rows.map(([k, r]) => ['at ' + k + ' at most ' + Math.round((allow(k) - 1) * 100) + '% more triangles than before the cards (' + f(r.tris) + ' against ' + f(before[k]) + ')',
+          r.tris <= allow(k) * before[k]]),
+        ['from 55 units up the cards near the camera darken with shadows as the land beyond them does (' + v.shade.cards + ' cards; darker by ' + v.shade.drop.join(', ') + ' from top to bottom)',
+          v.shade.cards > 50000 && far > 5 && v.shade.drop.slice(3).every((d) => d > 0.45 * far)],
+        ['from 55 units up the cards reach past the centre of the screen (' + v.gaze.inside + ' units inside their edge; centre ' + v.gaze.ahead + ' ahead of the camera, radius ' + v.gaze.radius + ')',
+          v.gaze.inside !== null && v.gaze.inside >= 5],
+        ['no frame errors', v.frameError === null],
+      ];
+    },
+  },
+  {
+    // A parked, paused view drew the same frame at the display rate (123 frames in 2 s at 60 Hz).
+    name: 'idle',
+    timeout: 120000,
+    script: `await idle(); await sleep(500);
+      L.playback.pause(); L.follow.set(false);
+      const V = L.view;
+      const drawn = async (ms) => { const d0 = V.stats.drawn; await sleep(ms); return V.stats.drawn - d0; };
+      // The pixels of the next frame the view draws by itself (no invalidate), at most 2 s away.
+      const ownFrame = () => new Promise((resolve) => { const d0 = V.stats.drawn; const t0 = performance.now();
+        const tick = () => requestAnimationFrame(() => {
+          if (V.stats.drawn === d0 && performance.now() - t0 < 2000) return tick();
+          const c = document.createElement('canvas'); c.width = 48; c.height = 27;
+          const ctx = c.getContext('2d', { willReadFrequently: true }); ctx.drawImage(canvas, 0, 0, 48, 27);
+          const d = ctx.getImageData(0, 0, 48, 27).data; const g = new Uint8Array(48 * 27 * 3);
+          for (let i = 0, j = 0; i < d.length; i += 4) { g[j++] = d[i]; g[j++] = d[i + 1]; g[j++] = d[i + 2]; }
+          resolve({ g, own: V.stats.drawn !== d0 }); });
+        tick(); });
+      await sleep(1500);
+      const out = { parked: await drawn(2000) };
+      const p = L.controls.getPose();
+      const turning = (async () => { for (let i = 1; i <= 120; i++) { L.controls.setPose({ ...p, yaw: p.yaw + i * 0.1 }); await frame(); } })();
+      out.turning = await drawn(2000); await turning;
+      L.controls.setPose(p); await sleep(1500);
+      const before = await ownFrame();
+      await L.seek(inData(600000)); await idle();
+      out.afterSeek = await drawn(300);
+      const after = await ownFrame();
+      out.seekDiff = Math.round(gridDiff(before.g, after.g) * 100) / 100; out.ownFrames = before.own && after.own;
+      L.playback.play(); await sleep(300);
+      out.playing = await drawn(2000);
+      L.playback.pause(); await idle();
+      out.frameError = L.frameError || null;
+      return out;`,
+    expect: (v) => [
+      ['parked and paused, at most 4 frames in 2 s (' + v.parked + ')', v.parked <= 4],
+      ['a turning camera draws at least 60 frames in 2 s (' + v.turning + ')', v.turning >= 60],
+      ['a seek while parked is drawn without being asked (' + v.afterSeek + ' frames in the 0.3 s after it, mean RGB difference ' + v.seekDiff + ')',
+        v.ownFrames && v.afterSeek >= 5 && v.seekDiff > 1],
+      ['1x playback draws at least 100 frames in 2 s (' + v.playing + ')', v.playing >= 100],
+      ['no frame errors', v.frameError === null],
+    ],
+  },
+  {
+    name: 'device-lost',
+    script: `await idle(); await sleep(300);
+      const V = L.view; const root = document.getElementById('loading');
+      V.renderer.onDeviceLost({ api: 'WebGPU', message: 'simulated by the device-lost check', reason: null });
+      await sleep(200);
+      const d0 = V.stats.drawn; await sleep(500);
+      return { fatal: root.classList.contains('fatal') && !root.hidden, text: root.textContent.trim(), drawnAfter: V.stats.drawn - d0 };`,
+    expect: (v) => [
+      ['a lost GPU device shows the reload card (' + v.text.slice(0, 120) + ')', v.fatal && /graphics device was lost/.test(v.text) && /Reload the page/.test(v.text)],
+      ['and the app stops drawing (' + v.drawnAfter + ' frames)', v.drawnAfter === 0],
     ],
   },
   {
@@ -2103,11 +2600,12 @@ for (const check of CHECKS) {
   if (check.hash) url += check.hash.replace('BLOCK', String(hashBlock));
   const file = join(tmp, check.name + '.js');
   writeFileSync(file, PRELUDE + '\n' + check.script);
-  const m = check.mobile;
+  // mobile: a phone (touch input, mobile viewport); viewport: another desktop window size.
+  const m = check.mobile || check.viewport;
   const cli = [checker, '--url', url, '--wait-for', 'window.__landscape && window.__landscape.ready', '--timeout', String(check.timeout || 60000),
     '--settle', '300', '--script', file, '--width', String(m ? m.width : width), '--height', String(m ? m.height : height),
     '--dpr', String(m ? m.dpr : dpr), '--browser', browser];
-  if (m) cli.push('--mobile');
+  if (check.mobile) cli.push('--mobile');
   if (shots && check.shot) cli.push('--screenshot', join(shots, check.shot));
   const run = spawnSync(process.execPath, cli, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: (check.timeout || 60000) + 60000 });
   let report;

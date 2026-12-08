@@ -1,4 +1,4 @@
-// Fun menu memory (landscape/SPEC.md §8): the chosen craft and the best Stack sats run per
+// Fly menu memory (landscape/SPEC.md §8): the chosen craft and the best Stack sats run per
 // craft, in this browser only (localStorage key utxo-landscape-fun). Pure apart from the
 // storage passed in; anything unreadable falls back to the defaults.
 //

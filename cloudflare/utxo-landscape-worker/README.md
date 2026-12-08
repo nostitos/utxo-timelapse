@@ -7,15 +7,27 @@
 | Path | Source |
 |---|---|
 | `/` and the app files | Workers Static Assets from `landscape/web`; `landscape/web/.assetsignore` leaves out `dev/`. |
+| `/app/<hash>/<file>` | The app's files (all of `landscape/web` except `guide/` and `dev/`) under the content hash that `landscape/tools/app-hash.mjs` writes to `landscape/web/app-hash.txt` at every deploy (`[build]` in `wrangler.toml`). The app shell at `/` and `/explorer` names its script, styles, fonts and import map there and carries no ETag, so browsers keep the files as immutable and a new deployment's shell always names new files. Another deployment's hash gets today's files, revalidated; without `app-hash.txt` the shell is served unchanged. The rewritten import map is allowed by its own CSP hash. |
 | `/explorer` | Explicit entry to the same app shell. `/explorer/` and `/explorer.html` redirect here while preserving query options. On the public home domains, a first visit to `/` opens the app behind a welcome dialog (`ui/welcome.js`) that offers **About this site** (`/guide/`) or **Use the explorer**, while the renderer and dataset load behind it. Entering the app sets a one-year `bl_explorer` preference, so the welcome shows once. Shared view hashes, app options, existing saved settings, `/explorer` and the service aliases open the app directly. |
 | `/guide/` | The guide, *What remains* (`landscape/web/guide/`), from the same static assets. Its previews and captions (`.mp4`, `.webm`, `.m4a`, `.mp3`, `.vtt`) answer single byte ranges, 304 and HEAD with the security headers. The guide's HTML is `no-cache`; its other files are cached for an hour. Every spelling of the address (`/guide`, `/Guide/`, `/GUIDE`, `/guide.html`, `/guide/index.html`) and any page path below it without a file (`/guide/views`) redirect to `/guide/` (302, query kept); a missing file such as `/guide/missing.css` stays a 404. |
 | `/guide/film/<name>.mp4` | The guide's film, R2 object `landscape/guide/film/<name>.mp4` (lowercase letters, digits, dots and hyphens). It is too large for a static asset, so it is served like the dataset: single byte ranges, ETag and 304, immutable caching. The name carries the file's content hash. |
-| `/dataset/index.json` | Names the current dataset (`src/release.js`). The app reads it on startup. |
-| `/dataset/<id>/<file>` | R2 objects `landscape/<id>/<file>`, only for the ids in `src/release.js` and the dataset's file names. Single byte ranges, ETag and 304, immutable caching, CORS `*`, and an edge cache for whole objects and ranges up to 8 MiB. |
+| `/dataset/index.json` | Names the current dataset: the one the R2 object `landscape/current.json` names (see Automatic updates), or `src/release.js`'s without it. `no-store`; the app reads it on startup. |
+| `/dataset/<id>/<file>` | R2 objects `landscape/<id>/<file>`, except snapshots and chunks, which every dataset shares at `landscape/blobs/<sha256>` under the SHA-256 in the dataset's `manifest.json` and `chunks.json` (read once per Worker instance). Only for the ids that `landscape/current.json` and `src/release.js` name, and the dataset's file names. Single byte ranges, ETag and 304, immutable caching, CORS `*`, and an edge cache for whole objects and ranges up to 8 MiB. |
 | `/owners/index.json` | Names the current owner highlight data, `{id, url, tip}` from `owners` in `src/release.js`, `no-store`. While `owners` is `null` it is a 404, and the app hides its Owners view. |
 | `/owners/<id>/<file>` | R2 objects `landscape/owners/<id>/<file>` (`owners.json`, `long.bin`, `short/NNNN.bin`), only for the current and retained owner ids in `src/release.js`, served like the dataset. |
-| `/api/landscape/cell?block&col&row` | The inspector's history index: the lifecycle of one landscape cell from the 2D explorer's history shards, through the shared `lifecycleJson` in `../utxo-video-worker/src/history.js`. Satoshi ranges come from the dataset's `rows.bin`, the compiled row table, so they equal the native explorer's on every row. Rate limit 8 requests/s, burst 20, per IP and isolate; cached 24 h per release. |
+| `/api/landscape/cell?block&col&row` | The inspector's history index: the lifecycle of one landscape cell from the 2D explorer's history shards, through the shared `lifecycleJson` in `../utxo-video-worker/src/history.js`. Satoshi ranges come from the dataset's `rows.bin`, the compiled row table, so they equal the native explorer's on every row. Rate limit 8 requests/s, burst 20, per IP and isolate; cached 24 h per release and current dataset. |
+| `/api/landscape/tx?txid[&spends=0]` and `/api/landscape/txid?height&satoshi` | The transaction view (`landscape/web/ui/tx.js`): one whole transaction, every input with the block that created it and every output with the transaction that spent it, and the transactions that created outputs of an amount in a block. Both run the 2D explorer's `txResponse` and `txidResponse` (`../utxo-video-worker/src/bitcoin.js`) up to this dataset's tip, with the node and mempool.space upstream. The node's raw transaction is asked first: one with more than 16 inputs is mempool.space's, because the node's Mempool fetches every prevout one by one (6 to 16 s for 224 inputs). The dataset's change chunks date the inputs, the last 8 chunks staying in memory; an input they cannot date is looked up on the node by merkle proof (0.1 s whatever the size; a status costs as much as the whole transaction, 20 s for a coinjoin). Only mempool.space can name the transaction that spent an output, and it is the slow answer (0.2 to 0.9 s, at times several seconds): `spends=0` leaves the spenders out, so the outputs carry no `spent` and the answer says `partial: true`, in about 0.2 s. Inputs the change log cannot date are looked up, up to `TX_LOOKUP_LIMIT` transactions per answer (40 in `wrangler.toml`, 24 without the var), six at a time; the rest have no age. Each is a subrequest and this account's plan allows 50 per invocation; the paid Workers plan allows 1,000, and 900 then dates every input of the largest coinjoins. Rate limits per IP and isolate, spent only when a lookup misses the cache, are vars in `wrangler.toml` as `rate,burst`: `TX_RATE` (2/s, burst 100) for whole transactions and `txid`, which is the one that protects mempool.space, `NODE_RATE` (30/s, burst 600) for `spends=0` and `CELL_RATE` (30/s, burst 300) for cells; without the vars 2/s and 30, 8/s and 20, 8/s and 20. Cached 30 days per release. |
 | `/health`, `/robots.txt` | Liveness and crawler rules (`/dataset/`, `/owners/` and `/api/` disallowed). |
+
+### Your own Mempool
+
+Both Workers ask the maintainer's own Mempool before mempool.space (`cloudflare/utxo-video-worker/src/bitcoin.js`, shared by both). `MEMPOOL_API` in `wrangler.toml` names its `/api` URL, and the Workers VPC binding `MEMPOOL_NODE` carries those requests through a Cloudflare Tunnel, so the node has no public hostname. Without `MEMPOOL_API` everything goes to mempool.space, as before; without the binding (the local preview) requests go to the URL directly.
+
+The pieces, all in this Cloudflare account: the tunnel `umbrel-node` (Networking → Tunnels), the VPC Service `mempool-node` (Compute → VPC; HTTP to `127.0.0.1:3006`, the Umbrel Mempool app, through that tunnel) and, on the node, the container `cloudflared-umbrel-node` (`--network host --restart unless-stopped`, connector key in `/home/umbrel/cloudflared-umbrel-node/env`, mode 600). A deploy with the binding needs the Workers token to carry the **Connectivity Directory Bind** permission. Deleting the tunnel or the VPC Service cuts the node off; the Workers then fall back to mempool.space after the 5 s timeout, once a minute.
+
+- The Umbrel app runs Mempool in Electrum mode. Bitcoin Core keeps no spender index, so it reports an output as spent without naming the transaction that spent it, and outspends always come from mempool.space (one request per transaction).
+- It derives a transaction's height from its own tip, which lags Bitcoin Core for a moment after each block (and for minutes after a restart). The Worker checks the transaction's height against its block hash and asks mempool.space for the whole answer when they disagree, and it leaves an input undated when the looked-up height is not one of the creation blocks the change log lists for its amount.
+- A node that does not answer within 5 s, or answers with a 5xx, is skipped for a minute. Large transactions whose inputs come from other large transactions are slow there: the app loads every input of a transaction even for its status, about 4 s for a 250-input CoinJoin, so those fall back to mempool.space.
 
 Every response carries a Content Security Policy that allows the inline import map by hash (`importMapHash` in `src/release.js`), `data:` fonts (lil-gui embeds its icon font that way) and Cloudflare's analytics beacon, plus `Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Embedder-Policy: require-corp` and frame denial. Changing the import map in `index.html` requires a new hash: `node landscape/tools/csp-hash.mjs` prints it and `--check` compares it with `release.js`.
 
@@ -32,6 +44,7 @@ node landscape/tools/csp-hash.mjs --check
 node scripts/check_landscape_worker.mjs
 node --test landscape/tests/*.test.mjs
 git switch master && git pull --ff-only   # deploy what master holds, after the PR merges
+node scripts/check_live_release.mjs --preflight   # origin/master, nothing uncommitted
 cd cloudflare/utxo-landscape-worker
 CLOUDFLARE_API_TOKEN="$(cat ~/.config/utxo-r2/workers-token)" npx wrangler@4.86.0 deploy
 cd ../..
@@ -39,7 +52,7 @@ node scripts/check_live_release.mjs --wait 120
 curl -fsS https://bitcoinlandscape.com/dataset/index.json
 ```
 
-A deploy uploads the working tree's `landscape/web` and bundles `../utxo-video-worker/src/history.js`, `mapping.js` and that Worker's `release.js`, so the cell API follows the history routing current at deploy time. Deploy only from master after the change has merged: a deploy from a branch that lacks another merged release rolls that release back. Responses carry `X-Worker-Version`; bump `version` in `src/release.js` for every release. `scripts/check_live_release.mjs` fails unless the checkout is the fetched `origin/master` and every hostname of both Workers answers with the version in its `release.js` (`--wait` gives aliases time to catch up). Roll back with `npx wrangler@4.86.0 rollback`.
+A deploy uploads the working tree's `landscape/web` and bundles `../utxo-video-worker/src/history.js`, `mapping.js`, `r2_object.js` (the R2 file serving both Workers share) and that Worker's `release.js`, so the cell API follows the history routing current at deploy time. Deploy only from master after the change has merged: a deploy from a branch that lacks another merged release rolls that release back. Responses carry `X-Worker-Version`, and the app shell carries the same name as `<html data-release>`, which the app shows at the end of the HUD's status line and at the bottom of the help dialog (?), so a tab says which release its code came from; bump `version` in `src/release.js` for every release. `scripts/check_live_release.mjs` fails unless the checkout is the fetched `origin/master` and every hostname of both Workers answers with the version in its `release.js` (`--wait` gives aliases time to catch up); `--preflight` checks only the checkout, before the deploy, and also fails on uncommitted files under `cloudflare/` or `landscape/web/`, which a deploy would upload. Roll back with `npx wrangler@4.86.0 rollback`.
 
 ### Publish the guide's film
 
@@ -55,39 +68,43 @@ Record its `url`, `r2Key`, `bytes` and `sha256` under the film's `remote` entry 
 
 ## Publish a dataset
 
+Twice a week the node publishes the new files of a dataset for its tip and names it in `landscape/current.json`, with no deploy (`scripts/landscape_node_update.py`, [docs/landscape-auto-update.md](../../docs/landscape-auto-update.md)). By hand, run it on the node (`landscape_node_update.py run`) rather than these steps. The steps below describe a full dataset built on the Mac.
+
 Datasets are immutable: each one gets a new prefix `landscape/d<tip>-<yyyymmdd>`. The upload scripts need boto3 (`python3 -m venv /tmp/landscape_r2_venv && /tmp/landscape_r2_venv/bin/pip install boto3`). The checksum variables keep every upload a plain single PUT whose ETag is the file's MD5.
 
 1. Build and verify the dataset locally (`landscape_build`, `landscape_verify`; see `docs/landscape.md`).
-2. Upload everything except the manifest. `scripts/landscape_r2_publish.py` copies every file whose SHA-256 and size match the previous dataset (the chunks and snapshots before the old tip) inside R2 and uploads only the rest. The previous dataset directory needs only its `manifest.json` and `chunks.json`, which can be downloaded from `/dataset/<old-id>/`:
+2. Upload everything except the manifest. `scripts/landscape_r2_publish.py` stores each snapshot and chunk once for all datasets, at `landscape/blobs/<sha256>` under the SHA-256 that `manifest.json` and `chunks.json` record, and uploads only content the bucket does not hold yet: the update's new snapshots and chunks and the rewritten last chunk. `rows.bin`, `blocktimes.bin`, `blocktimes-delta.bin` (datasets built since November 2026) and `chunks.json` go to the dataset's prefix. A rerun skips everything already present, and a first publication uploads everything:
    ```sh
    export AWS_REQUEST_CHECKSUM_CALCULATION=when_required AWS_RESPONSE_CHECKSUM_VALIDATION=when_required
    /tmp/landscape_r2_venv/bin/python scripts/landscape_r2_publish.py "/Volumes/4T Data/buv_render/landscape_<tip>" \
-     "/Volumes/4T Data/buv_render/landscape_<old-tip>" --prefix landscape/<id> --old-prefix landscape/<old-id> \
-     --state ~/.config/utxo-r2/landscape-<id>-publish.json --no-manifest
+     --prefix landscape/<id> --no-manifest
    ```
-   On October 9, 2026 it copied 4,382 chunks (18.3 GB) in about 3 minutes; the 1,101 snapshots still had to be uploaded (57.8 GB, 36 minutes at 27 MB/s), because their headers recorded the grid size of the dataset. Snapshots now describe their own grid: the first dataset built with that format, `d971587-20261015` on October 15, copied 4,416 chunks (18.5 GB) and uploaded its 1,103 snapshots once more with the new chunks (58.0 GB in 52 minutes at about 19 MB/s); later datasets copy every snapshot before the old tip. On October 18, `d972052-20261018` copied 5,527 files (76.4 GB) inside R2 and uploaded 10 (195 MB) in 8 minutes. On October 23, `d972848-20261023` copied 5,532 files (76.5 GB) and uploaded 14 (295 MB) in 9 minutes. On November 2, `d974310-20261102` copied 5,541 files (76.7 GB) and uploaded 21 (407 MB) in 5 minutes with 32 workers. On November 3, `d974481-20261103` copied 5,557 files (77.0 GB) and uploaded 6 (100 MB) in 4 minutes. For a first publication, upload everything:
-   ```sh
-   export AWS_REQUEST_CHECKSUM_CALCULATION=when_required AWS_RESPONSE_CHECKSUM_VALIDATION=when_required
-   /tmp/landscape_r2_venv/bin/python scripts/r2_upload_tree_singlepart.py "/Volumes/4T Data/buv_render/landscape_<tip>" \
-     --prefix landscape/<id> --endpoint https://f147815debbc98aca5b60c0caeeb29e6.r2.cloudflarestorage.com \
-     --credentials ~/.config/utxo-r2/credentials --state ~/.config/utxo-r2/landscape-<id>-state.json \
-     --workers 8 --include .bin chunks.json
-   ```
-3. `/tmp/landscape_r2_venv/bin/python scripts/landscape_r2_verify.py "/Volumes/4T Data/buv_render/landscape_<tip>" --prefix landscape/<id> --no-manifest` checks every object's size and MD5 and that nothing else exists under the prefix.
-4. Upload `manifest.json` (`landscape_r2_publish.py` without `--no-manifest`, or `r2_upload_tree_singlepart.py` with `--include manifest.json`), then run step 3 without `--no-manifest`.
-5. In `src/release.js`, set `dataset` to the new id and tip, move the previous id to `retainedDatasetIds`, bump `version`, then deploy and verify.
-6. Keep the current dataset and its immediate predecessor for rollback. After older datasets have
-   had a grace period of a few days, remove their ids from `retainedDatasetIds`, deploy and verify
-   both supported datasets, then delete only their retired prefixes:
+   Until November 2026 every dataset was a full copy of about 77 GB, mostly made by copies inside R2: the November 3 dataset `d974481-20261103` copied 5,557 files (77.0 GB) and uploaded 6 (100 MB). With shared files it stores only those 6. On November 4, `d974621-20261104`, the first dataset published this way, uploaded 4 files (96 MB) in 9 s and shared the other 5,558.
+3. `/tmp/landscape_r2_venv/bin/python scripts/landscape_r2_verify.py "/Volumes/4T Data/buv_render/landscape_<tip>" --prefix landscape/<id> --no-manifest` checks every file's size and MD5, the snapshots and chunks under `landscape/blobs/`, and that nothing else exists under the prefix.
+4. Upload `manifest.json` (`landscape_r2_publish.py` without `--no-manifest`), then run step 3 without `--no-manifest`.
+5. Name the dataset in `landscape/current.json` (see Automatic updates); the Worker serves it within a minute.
+6. A retained dataset costs only its own files under its prefix (about 1 MB), because it shares its snapshots and chunks with the others. To retire one, remove its id from `retainedDatasetIds` in `landscape/current.json` and in `src/release.js` (deploy), check that `/dataset/<old-id>/manifest.json` is a 404, then delete its prefix:
    ```sh
    AWS_SHARED_CREDENTIALS_FILE=~/.config/utxo-r2/credentials aws s3 rm s3://utxo-video/landscape/<old-id>/ --recursive \
      --endpoint-url https://f147815debbc98aca5b60c0caeeb29e6.r2.cloudflarestorage.com
    ```
-
-   Server-side copies still occupy a full dataset's storage. Do not accumulate every old dataset.
+   Never delete under `landscape/blobs/` by prefix: every dataset reads from it. Shortcut: shared files that no dataset lists any more (each update's replaced last chunk, a few MB) are not pruned; add a sweep that keeps every file named by a supported dataset's tables if they ever add up.
    Retention of the 2D stream and history follows object references in the supported playlists and
    per-shard catalogues: a prefix's age does not establish that its contents are obsolete. Preserve
    current local manifests, the publication catalogue, checkpoints and append ledgers for updates.
+
+## Automatic updates
+
+The R2 object `landscape/current.json` names the current dataset, so a new tip needs no deploy:
+
+```json
+{"format": "utxo-landscape-current-1", "serial": 2, "updatedUtc": "2026-12-08T10:31:02+00:00",
+ "dataset": {"id": "d979400-20261208", "tip": 979400}, "retainedDatasetIds": ["d978811-20261204", "d974621-20261104"]}
+```
+
+`src/data.js` reads it at most once a minute per Worker instance and checks it: a dataset id of the form `d<tip>-<yyyymmdd>` that starts with its own tip, a positive `serial` and valid retained ids. The dataset it names is current: `/dataset/index.json`, the cell API's column range, the transaction lookups' tip and the change log that dates their inputs follow it, and cached cells and lookups are keyed by `version` and dataset. Its retained ids and every dataset `src/release.js` names stay servable. When the object is missing, `src/release.js`'s dataset is current, exactly as before the pointer. When it cannot be read or fails the check, the last good value keeps serving (`src/release.js`'s, retried every 5 s, before one has loaded), and the error is logged.
+
+`scripts/landscape_node_update.py` writes it on the node after the dataset has passed every check ([docs/landscape-auto-update.md](../../docs/landscape-auto-update.md)); its `rollback` command names the previous dataset again. While the object exists, `dataset` in `src/release.js` is only the fallback, so a deploy never changes the current dataset; `check_live_release.mjs` compares `X-Worker-Version`, which stays `version` from `src/release.js`.
 
 ## Publish owner data
 
@@ -127,9 +144,12 @@ To roll back, set `owners` to the previous id (kept in `retainedOwnersIds`), or 
 curl -fsSI https://3d.bitcointimelapse.com/
 curl -fsS -H 'Range: bytes=0-127' https://3d.bitcointimelapse.com/dataset/<id>/snapshots/0966827.bin | xxd | head -2
 curl -fsS 'https://3d.bitcointimelapse.com/api/landscape/cell?block=314000&col=4287&row=1515'
+curl -sS -o /dev/null -H 'Accept-Encoding: br, gzip, zstd' -D - https://3d.bitcointimelapse.com/dataset/<id>/chunks/00000.bin | grep -i -E 'content-(type|encoding)'
 ~/.nvm/versions/node/v22.23.2/bin/node landscape/tests/shell-browser-checks.mjs --url https://3d.bitcointimelapse.com/ --explorer https://3d.bitcointimelapse.com
 ```
 
 The example cell returns 1 live output of 21,236 sat and 3 spent before block 314,000, the same as the native explorer. Check real playback in a browser; HTTP 200 alone does not prove the replay works.
 
-Storage is about 76 GB per dataset (1,109 snapshots and 4,451 chunks at block 974,481), roughly 1.1 USD a month in R2. Egress is free; browsers read with ranges, and the edge cache absorbs repeated ranges.
+Change chunks and `blocktimes-delta.bin` are read whole, so the Worker labels them `application/x-protobuf`, a type Cloudflare compresses for browsers that accept Brotli, gzip or Zstandard (a chunk shrinks by about a third); the app reads them as bytes and checks each chunk's SHA-256 after decoding. Snapshots stay `application/octet-stream`: they are read in ranges, and partial (206) responses are never compressed. The chunk check above must show a `content-encoding` header; without one, set the type back to `application/octet-stream` and add a Cloudflare Compression Rule for `/dataset/*/chunks/*` instead.
+
+Storage is about 77 GB for all datasets together, because they share their snapshots and chunks (1,109 snapshots and 4,453 chunks at block 974,621), roughly 1.2 USD a month in R2. Egress is free; browsers read with ranges, and the edge cache absorbs repeated ranges.

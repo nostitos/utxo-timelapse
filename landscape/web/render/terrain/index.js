@@ -2,7 +2,7 @@
 //
 // createTerrain({ renderer, scene, camera, settings, manifest, rows, blocktimes, capabilities,
 //   labelsElement }) → { object3d, applyFrame, setBlock, update, pick, heightAt, focusDistance,
-//   setDetailAhead, onFlashes, stats, dispose }
+//   setDetailAhead, onFlashes, setOwners, drawSignature, stats, dispose }
 import {
   Group, Mesh, PlaneGeometry, MeshStandardNodeMaterial, MeshBasicNodeMaterial, DoubleSide, Vector3, Matrix4,
   Color,
@@ -17,12 +17,13 @@ import {
   buildPatchGeometry, buildTerrainMaterial, createPatchInstances, createHeightfieldMesh, MAX_PATCH_INSTANCES, whaleBandEnd,
 } from './heightfield.js';
 import {
-  selectTiles, cellSize, patchBounds, boxVisible, boxDistance, PATCH_CELLS, PATCHES_PER_SIDE,
+  selectTiles, cellSize, patchBounds, boxVisible, boxDistance, gazeSlide, PATCH_CELLS, PATCHES_PER_SIDE,
 } from './lod.js';
 import { createColumns, NEAR_PX } from './columns.js';
 import { createAxisLabels } from './labels.js';
 import { createFlashes } from './flashes.js';
 import { noGBufferWrites } from '../gbuffer.js';
+import { sunDirection, SHADOW_LAYER } from '../env.js';
 
 // Fallback values for ids the settings store might not provide (SPEC §7 defaults).
 export const TERRAIN_DEFAULTS = Object.freeze({
@@ -34,11 +35,11 @@ export const TERRAIN_DEFAULTS = Object.freeze({
   'amp.heatFloor': 0.35, 'amp.heatReference': 100, 'amp.heatEdge': 0.15, 'amp.heatEdgeBlocks': 4032,
   'amp.flashSize': 1, 'amp.flashThreshold': 0.0001, 'amp.edgeGlow': 0.25, 'amp.edgeBlocks': 1008,
   'amp.nowPlane': 0.15,
-  'geo.smoothing': 'bilinear', 'geo.stepped': false, 'geo.steppedWhales': true, 'geo.subdivision': 1, 'geo.columns': true,
+  'geo.smoothing': 'bilinear', 'geo.stepped': false, 'geo.steppedWhales': true, 'geo.whaleShadows': true, 'geo.subdivision': 1, 'geo.columns': true,
   'geo.uniform': false, 'geo.uniformLevel': 1,
   'geo.columnRadius': 4096, 'geo.instanceBudget': 1000000, 'geo.columnGap': 0, 'geo.columnWidth': 1, 'geo.lodBias': 0,
   'geo.columnShape': 'oval', 'geo.cylinderSides': 12, 'geo.farColumns': 'prism', 'geo.farShadows': true,
-  'geo.columnPixels': 4,
+  'geo.columnPixels': 4, 'geo.cardPixels': 2,
   'geo.pixelsPerCell': 3, 'geo.tileBudget': 225, 'geo.skirts': true, 'geo.wireframe': false,
   'light.emissive': 0.4, 'light.albedo': 0.85, 'light.rim': 0.35, 'light.rimColor': '#99bbff',
   'light.roughness': 0.65, 'light.metalness': 0.05, 'light.floorReflection': 0,
@@ -108,21 +109,53 @@ export function createTerrain({ renderer, scene, camera, settings, manifest, row
     }
     hfLevels.clear();
   }
+  // The whale band's stepped mesh holds about half the triangles of a view along the whale rows,
+  // four times those of its smooth surface, so it never casts shadows: with Whale row shadows on
+  // (High and above) a smooth copy of its patches ('whaleShadow', drawn into the shadow maps
+  // only) casts them.
+  const castsShadow = (key) => (key === 'whaleShadow' ? !!get('geo.whaleShadows') : !(key === 'stepped' && mode && mode.whaleSteps));
+  // The cards cast no shadows: a card facing a low sun covers far more of a shadow map than the
+  // ground it stands on, and 800,000 of them cost more than the rest of the shadow pass. The
+  // patches hidden under them cast instead ('cardShadow': smooth, in the shadow maps only), as
+  // the landscape beyond the cards does, so shadows fall the same on both sides of their edge.
   function hfLevel(key) {
     let L = hfLevels.get(key);
     if (!L) {
       const stepped = key === 'stepped';
-      const sub = stepped ? 1 : key;
-      const band = mode.whaleSteps ? (stepped ? 'in' : 'out') : null;
+      const shadowOnly = key === 'cardShadow';
+      const sub = stepped || shadowOnly ? 1 : key;
+      // Under the cards the whale rows cast with the rest, unless Whale row shadows is off.
+      let band = mode.whaleSteps ? (stepped ? 'in' : 'out') : null;
+      if (shadowOnly && get('geo.whaleShadows')) band = null;
       const inst = createPatchInstances(instCapacity);
       const geometry = buildPatchGeometry({ sub, stepped });
       const material = buildTerrainMaterial({ atlas, shading, instances: inst, mode: { ...mode, stepped, sub, band }, view: viewU });
       material.wireframe = !!get('geo.wireframe');
       const m = createHeightfieldMesh(geometry, material);
-      m.name = 'TerrainHeightfield' + (stepped ? 'Stepped' : 'Sub' + sub);
+      m.name = 'TerrainHeightfield' + (stepped ? 'Stepped' : shadowOnly ? 'CardShadow' : 'Sub' + sub);
+      m.castShadow = castsShadow(key);
+      if (shadowOnly) { m.layers.set(SHADOW_LAYER); m.receiveShadow = false; }
       object3d.add(m);
       L = { key, sub, inst, geometry, material, mesh: m };
       hfLevels.set(key, L);
+    }
+    return L;
+  }
+  /** The whale band's shadow caster: smooth sub-1 patches on the stepped level's instances. */
+  function whaleShadowLevel() {
+    let L = hfLevels.get('whaleShadow');
+    if (!L) {
+      const S = hfLevel('stepped');
+      const geometry = buildPatchGeometry({ sub: 1, stepped: false });
+      const material = buildTerrainMaterial({ atlas, shading, instances: S.inst, mode: { ...mode, stepped: false, sub: 1, band: 'in' }, view: viewU });
+      const m = createHeightfieldMesh(geometry, material);
+      m.name = 'TerrainHeightfieldWhaleShadow';
+      m.layers.set(SHADOW_LAYER);
+      m.receiveShadow = false;
+      m.castShadow = castsShadow('whaleShadow');
+      object3d.add(m);
+      L = { key: 'whaleShadow', sub: 1, inst: S.inst, geometry, material, mesh: m };
+      hfLevels.set('whaleShadow', L);
     }
     return L;
   }
@@ -227,17 +260,29 @@ export function createTerrain({ renderer, scene, camera, settings, manifest, row
    * shape to show, and the stepped heightfield draws them. Measured from the ground under
    * the camera, that is a disc of radius sqrt(dMax^2 - h^2) around it (h = height above the
    * terrain there), capped by geo.columnRadius. Cells at least NEAR_PX wide get the full
-   * cylinder (nearCells). Returns {focus: [x, z], radiusCells, nearCells}.
+   * cylinder (nearCells). Cards continue to cells geo.cardPixels wide (cardCells; 0 = off).
+   * Returns {focus: [x, z], radiusCells, nearCells, cardCells}.
    */
   function columnRegion(cam, projScale) {
     const o = cam.position;
     const h = Math.max(0, o.y - Math.max(0, heightAt(o.x, o.z)));
-    const reach = (px) => {
-      const d = (0.064 * projScale) / Math.max(0.5, px);
-      return d > h ? Math.sqrt(d * d - h * h) / 0.064 : 0;
-    };
+    const far = (px) => (0.064 * projScale) / Math.max(0.5, px); // eye distance where a cell is px wide
+    const reach = (px, height = h) => (far(px) > height ? Math.sqrt(far(px) ** 2 - height * height) / 0.064 : 0);
     const px = get('geo.columnPixels') / aheadReach;
-    return { focus: [o.x, o.z], eye: [o.x, o.z], radiusCells: Math.min(get('geo.columnRadius'), reach(px)), nearCells: reach(NEAR_PX) };
+    const cardPx = get('geo.cardPixels') / aheadReach;
+    // Seen from high up, the ground under the camera is off screen or at its bottom edge, so
+    // the cards are measured from a point ahead of the eye on its line of sight (gazeSlide) and
+    // follow the view. The slide stops where the finest tiles end (their cells are half the
+    // terrain's pixel threshold wide), so it loads none, and keeps the columns inside the cards.
+    let slide = 0;
+    if (cardPx > 0 && aheadShift === 0 && aheadReach === 1 && !cam.isOrthographicCamera) {
+      cam.getWorldDirection(aheadDir);
+      const tiles = far((get('geo.pixelsPerCell') * 2 ** -get('geo.lodBias')) / 2);
+      slide = gazeSlide(far(cardPx), h, -aheadDir.y, Math.min(far(cardPx) - far(px), tiles - far(cardPx)));
+    }
+    return { focus: [o.x, o.z], eye: [o.x, o.z], radiusCells: Math.min(get('geo.columnRadius'), reach(px)), nearCells: reach(NEAR_PX),
+      cardFocus: [o.x + slide * aheadDir.x, o.z + slide * aheadDir.z],
+      cardCells: cardPx > 0 ? Math.min(get('geo.columnRadius'), reach(cardPx, h + slide * aheadDir.y)) : 0 };
   }
 
   // Detail ahead (plane mode): the column disc reaches "reach" times farther (cells down to
@@ -260,6 +305,7 @@ export function createTerrain({ renderer, scene, camera, settings, manifest, row
     // Looking straight down keeps the disc centred: the shift scales with the horizontal part.
     const s = (aheadShift * R * Math.min(1, m * 1.5)) / m;
     region.focus = [region.eye[0] + aheadDir.x * s, region.eye[1] + aheadDir.z * s];
+    region.cardFocus = region.focus;
   }
   const needs = { rebuild: false, capacity: false };
   function applySetting(id, value) {
@@ -274,6 +320,7 @@ export function createTerrain({ renderer, scene, camera, settings, manifest, row
         break;
       case 'display.labels': if (labels) labels.setVisible(!!value); break;
       case 'geo.wireframe': for (const L of hfLevels.values()) { L.material.wireframe = !!value; L.material.needsUpdate = true; } break;
+      case 'geo.whaleShadows': { const L = hfLevels.get('whaleShadow'); if (L) L.mesh.castShadow = castsShadow('whaleShadow'); needs.rebuild = true; break; }
       case 'geo.tileBudget': needs.capacity = true; break;
       case 'amp.nowPlane': nowOpacity.value = value; placeNowPlane(); break;
       case 'amp.flashSize': if (!(value > 0)) flashes.clear(); break;
@@ -370,7 +417,16 @@ export function createTerrain({ renderer, scene, camera, settings, manifest, row
     // reaches, also when Column distance asks for cells smaller than the terrain's detail.
     const region = mode.columns ? columnRegion(cam, projScale) : null;
     const colR = region ? Math.min(region.radiusCells, columns ? columns.state.budgetCells : Infinity) * 0.064 : 0;
+    // The card ring hides the heightfield out to its radius; it adds no tiles (resident L0 only).
+    const outR = region ? Math.max(colR, Math.min(region.cardCells, columns ? columns.state.cardBudgetCells : Infinity) * 0.064) : 0;
     if (region) moveRegionAhead(region, cam, colR);
+    if (region) {
+      // The column disc stays inside the card disc, whose circle masks the heightfield.
+      const [fx, fz] = region.focus;
+      const off = Math.hypot(region.cardFocus[0] - fx, region.cardFocus[1] - fz);
+      const k = off > outR - colR ? Math.max(0, outR - colR) / off : 1;
+      region.cardFocus = [fx + (region.cardFocus[0] - fx) * k, fz + (region.cardFocus[1] - fz) * k];
+    }
     const mustRefine = colR > 0
       ? (id) => {
         const t = tileInfo(grid, id);
@@ -395,26 +451,28 @@ export function createTerrain({ renderer, scene, camera, settings, manifest, row
     const maxSub = mode.stepped ? 1 : mode.sub;
     const whiteRow = mode.whaleSteps ? shading.heightParams().whiteRow : -1;
     const L0 = grid.levels[0];
+    // 0: drawn; 1: hidden under the cards (it still casts their shadows); 2: hidden under the columns.
+    const shadowsOn = !!get('light.shadows');
     const insideColumns = (t, px, py) => {
-      if (!(colR > 0)) return false;
+      if (!(outR > 0)) return 0;
       const { cw, ch } = cellSize(grid, t.level);
       const x0 = (t.col0 + px * PATCH_CELLS) * cw;
       const z0 = (t.row0 + py * PATCH_CELLS) * ch;
       const x1 = (t.col0 + Math.min(t.cols, (px + 1) * PATCH_CELLS)) * cw;
       const z1 = (t.row0 + Math.min(t.rows, (py + 1) * PATCH_CELLS)) * ch;
-      const fx = Math.max(Math.abs(x0 - region.focus[0]), Math.abs(x1 - region.focus[0]));
-      const fz = Math.max(Math.abs(z0 - region.focus[1]), Math.abs(z1 - region.focus[1]));
-      if (fx * fx + fz * fz >= colR * colR) return false;
-      if (t.level === 0) return true;
+      const far2 = (f) => Math.max(Math.abs(x0 - f[0]), Math.abs(x1 - f[0])) ** 2 + Math.max(Math.abs(z0 - f[1]), Math.abs(z1 - f[1])) ** 2;
+      if (far2(region.cardFocus) >= outR * outR) return 0;
+      const under = far2(region.focus) < colR * colR ? 2 : 1;
+      if (t.level === 0) return under;
       // A coarser patch hides only where every L0 tile under it is resident (the mask's test).
       const tx0 = Math.floor(x0 / 0.064 / 256);
       const tx1 = Math.min(L0.tilesX - 1, Math.floor((x1 / 0.064 - 1e-6) / 256));
       const tz0 = Math.floor(z0 / 0.1 / 256);
       const tz1 = Math.min(L0.tilesY - 1, Math.floor((z1 / 0.1 - 1e-6) / 256));
       for (let ty = tz0; ty <= tz1; ty++) {
-        for (let tx = tx0; tx <= tx1; tx++) if (!atlas.isResident(L0.firstTile + ty * L0.tilesX + tx)) return false;
+        for (let tx = tx0; tx <= tx1; tx++) if (!atlas.isResident(L0.firstTile + ty * L0.tilesX + tx)) return 0;
       }
-      return true;
+      return under;
     };
     let hiddenPatches = 0;
     for (const { id, mask } of sel.draw) {
@@ -434,8 +492,10 @@ export function createTerrain({ renderer, scene, camera, settings, manifest, row
         const py = (b / PATCHES_PER_SIDE) | 0;
         const bb = patchBounds(grid, id, px, py, heightBound(maxV));
         if (!boxVisible(planes, bb)) continue;
-        if (insideColumns(t, px, py)) {
+        const hidden = insideColumns(t, px, py);
+        if (hidden) {
           hiddenPatches++;
+          if (hidden === 1 && shadowsOn) list.push({ id, slot, px, py, d: 0, key: 'cardShadow', t });
           continue;
         }
         const d = boxDistance(pos.x, pos.y, pos.z, bb);
@@ -468,7 +528,7 @@ export function createTerrain({ renderer, scene, camera, settings, manifest, row
     const counts = new Map();
     let n = 0;
     let triangles = 0;
-    for (const key of HF_KEYS) {
+    for (const key of [...HF_KEYS, 'cardShadow']) {
       let k = 0;
       for (const p of list) if (p.key === key) k++;
       if (!k) {
@@ -502,9 +562,17 @@ export function createTerrain({ renderer, scene, camera, settings, manifest, row
       L.inst.count = i;
       L.geometry.instanceCount = i;
       L.mesh.visible = i > 0;
+      if (key === 'cardShadow') continue; // not in the picture: stats count what the camera draws
       counts.set(key, i);
       n += i;
       triangles += i * L.geometry.userData.triangles;
+    }
+    // The whale band's shadows: the stepped patches again, smooth and in the shadow maps only.
+    const steppedCount = mode.whaleSteps ? counts.get('stepped') || 0 : 0;
+    if (steppedCount > 0 || hfLevels.has('whaleShadow')) {
+      const W = steppedCount > 0 ? whaleShadowLevel() : hfLevels.get('whaleShadow');
+      W.geometry.instanceCount = steppedCount;
+      W.mesh.visible = steppedCount > 0 && W.mesh.castShadow;
     }
 
     atlas.flush();
@@ -514,6 +582,9 @@ export function createTerrain({ renderer, scene, camera, settings, manifest, row
         budget: Math.round(get('geo.instanceBudget')), gap: get('geo.columnGap'), width: get('geo.columnWidth'), dataVersion: atlas.version,
         shape: get('geo.columnShape'), sides: Number(get('geo.cylinderSides')),
         farStyle: get('geo.farColumns'), farShadows: !!get('geo.farShadows'),
+        cardCells: region.cardCells, cardFocus: region.cardFocus, planes,
+        // Off-screen columns stay listed while their shadow can reach the view.
+        sun: get('light.shadows') ? sunDirection(Number(get('light.sunAzimuth')), Number(get('light.sunElevation'))).toArray() : null,
       });
     } else if (columns) {
       columns.update({ enabled: false, gap: get('geo.columnGap') });
@@ -531,6 +602,8 @@ export function createTerrain({ renderer, scene, camera, settings, manifest, row
     flashes.update(performance.now(), 1 / projScale);
     stats.flashes = flashes.stats.active;
     stats.columns = columns && mode.columns ? columns.state.drawn : 0;
+    stats.cards = columns && mode.columns ? columns.state.cards : 0;
+    stats.cardRadius = columns && mode.columns && columns.state.cards > 0 ? columns.state.cardCells : 0;
     stats.columnTiles = columns && mode.columns ? columns.state.tiles : 0;
     stats.columnRadius = columns && mode.columns ? columns.state.effectiveCells : 0;
     // What the column disc asked for and how many columns it needed (the budget may cut it).
@@ -544,6 +617,8 @@ export function createTerrain({ renderer, scene, camera, settings, manifest, row
     stats.uniformCoarser = fixedLevel === null ? 0 : sel.draw.filter((d) => tileInfo(grid, d.id).level > fixedLevel).length;
     // How far the column disc sits ahead of the camera (world units; plane mode moves it).
     stats.columnAhead = region ? Math.hypot(region.focus[0] - region.eye[0], region.focus[1] - region.eye[1]) : 0;
+    // How far the cards' centre sits from the camera's base (map mode slides it toward the view).
+    stats.cardAhead = region ? Math.hypot(region.cardFocus[0] - region.eye[0], region.cardFocus[1] - region.eye[1]) : 0;
     stats.instances = n + stats.columns;
     stats.patches = n;
     stats.patchesUnderColumns = hiddenPatches;
@@ -551,9 +626,10 @@ export function createTerrain({ renderer, scene, camera, settings, manifest, row
     stats.resident = resident;
     stats.selected = sel.selected;
     stats.desired = sel.desired.length;
+    stats.missing = sel.desired.filter((id) => !atlas.isResident(id)).length; // still loading
     stats.columnShape = columns && mode.columns ? columns.state.shape : null;
     const cs = columns && mode.columns && columns.state.tiles > 0 ? columns.state : null;
-    stats.triangles = triangles + (cs ? cs.near * cs.trianglesPerColumn + cs.far * cs.trianglesFar : 0);
+    stats.triangles = triangles + (cs ? cs.near * cs.trianglesPerColumn + cs.far * cs.trianglesFar + cs.cards * cs.trianglesCard : 0);
     stats.patchesBySub = { 1: counts.get(1) || 0, 2: counts.get(2) || 0, 4: counts.get(4) || 0, stepped: counts.get('stepped') || 0 };
     stats.lodMs = performance.now() - t0;
 
@@ -786,10 +862,24 @@ export function createTerrain({ renderer, scene, camera, settings, manifest, row
    * Owner layer: entity colours (sRGB hex, in owners.json order) turn it on, null turns it
    * off. The atlas gains or frees its owner plane and the materials rebuild on the next update.
    */
+  let ownerVersion = 0;
   function setOwners(colors) {
     shading.setOwnerColors(colors || []);
     U.ownersOn.value = colors ? 1 : 0;
     atlas.setOwners(!!colors);
+    ownerVersion++;
+  }
+
+  /**
+   * What the terrain contributes to the picture besides the camera and the settings, as one
+   * string: it changes with tile data, residency and layout, uploads still pending (WebGL2),
+   * the block, column rebuilds and their counts, and the owner colours. The view skips drawing
+   * while it and everything else stay the same (render/idle.js).
+   */
+  function drawSignature() {
+    const c = columns && mode.columns ? columns.state : null;
+    return [atlas.version, atlas.layoutVersion, atlas.residencyVersion, atlas.pendingLayers.size, atlas.pendingOwnerLayers.size,
+      currentBlock, c ? c.dispatches : -1, c ? c.near : -1, c ? c.far : -1, c ? c.cards : -1, ownerVersion].join();
   }
 
   function dispose() {
@@ -808,7 +898,7 @@ export function createTerrain({ renderer, scene, camera, settings, manifest, row
   }
 
   return {
-    object3d, applyFrame, setBlock, update, pick, heightAt, focusDistance, setDetailAhead, onFlashes, setOwners, stats, dispose,
+    object3d, applyFrame, setBlock, update, pick, heightAt, focusDistance, setDetailAhead, onFlashes, setOwners, drawSignature, stats, dispose,
     // extras for dev pages and tests
     atlas, shading, grid, cellAt, get mode() { return mode; }, get drawn() { return drawn; },
     get meshes() { return { heightfield: [...hfLevels.values()].map((L) => L.mesh), floor, nowPlane, columns: columns ? columns.mesh : null }; },

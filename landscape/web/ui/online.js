@@ -1,12 +1,12 @@
 // Online versus local behaviour of the app shell (docs/landscape.md "Online"). Pure module.
 //
 // Local runs (localhost, 127.0.0.1, [::1]) keep the development defaults: the dataset served by
-// landscape/tools/serve.mjs at /dataset/, the native explorer on 127.0.0.1:12989 for both the
-// cell API and the 2D link, and the schema's startup preset (High). Online, the site's Worker
-// names the current dataset in /dataset/index.json, answers the cell API itself, the 2D link
-// opens the public explorer, and a first visit starts at an adaptive quality.
+// landscape/tools/serve.mjs at /dataset/ and the schema's startup preset (High). Online, the
+// site's Worker names the current dataset in /dataset/index.json and a first visit starts at an
+// adaptive quality. Either way the page's own server answers the cell API (serve.mjs passes it
+// on to the public site) and the 2D link opens the public explorer; ?explorer=URL on a local run
+// asks a native explorer for both instead.
 
-export const LOCAL_EXPLORER = 'http://127.0.0.1:12989';
 export const PUBLIC_2D_EXPLORER = 'https://bitcointimelapse.com/explorer';
 export const ADAPTIVE_DISPLAY = Object.freeze({
   'display.autoScale': true, 'display.targetFps': 60, 'display.scaleMin': 0.5, 'display.scaleMax': 1,
@@ -25,8 +25,8 @@ export function isLocalHost(hostname) {
 export function resolveEndpoints({ hostname, origin, query = new URLSearchParams() }) {
   const local = isLocalHost(hostname);
   const trim = (s) => String(s).replace(/\/+$/, '');
-  const apiBase = trim(query.get('explorer') || (local ? LOCAL_EXPLORER : origin));
-  const linkBase = query.get('explorer2d') ? trim(query.get('explorer2d')) : local ? apiBase + '/' : PUBLIC_2D_EXPLORER;
+  const apiBase = trim(query.get('explorer') || origin);
+  const linkBase = query.get('explorer2d') ? trim(query.get('explorer2d')) : local && query.get('explorer') ? apiBase + '/' : PUBLIC_2D_EXPLORER;
   return { local, apiBase, link2d: (block, x, y) => linkBase + '?block=' + block + '&x=' + x + '&y=' + y };
 }
 
@@ -71,7 +71,7 @@ export function startupMode({ query = new URLSearchParams(), local }) {
   return local ? 'high' : 'adaptive';
 }
 
-/** Device traits for chooseStartup (touch-only = coarse primary pointer without hover). */
+/** Device traits for chooseStartup (touch-only = coarse primary pointer without hover; dpr = device pixel ratio). */
 export function deviceTraits(win = globalThis) {
   const mm = (q) => {
     try {
@@ -81,21 +81,32 @@ export function deviceTraits(win = globalThis) {
     }
   };
   const mem = win.navigator && typeof win.navigator.deviceMemory === 'number' ? win.navigator.deviceMemory : NaN;
-  return { coarseOnly: mm('(pointer: coarse)') && !mm('(hover: hover)'), deviceMemory: mem };
+  return { coarseOnly: mm('(pointer: coarse)') && !mm('(hover: hover)'), deviceMemory: mem, dpr: Number(win.devicePixelRatio) || 1 };
+}
+
+/**
+ * A device that gets the light settings: no WebGPU, a software (fallback) WebGPU adapter, touch
+ * only, or 4 GB of memory or less (only Chromium reports memory).
+ */
+export function isLowEnd({ backend, fallback = false, coarseOnly = false, deviceMemory = NaN }) {
+  return backend !== 'webgpu' || !!fallback || !!coarseOnly || (Number.isFinite(deviceMemory) && deviceMemory <= 4);
 }
 
 /**
  * Startup quality. Only an adaptive first visit (no saved settings; a link's settings do not
  * count, since links never set the quality) changes anything: Balanced with auto resolution
- * scaling, or Performance with a notice on a WebGL2-only, touch-only or low-memory (4 GB or
- * less) device. Returns null otherwise.
+ * scaling, or Performance with a notice on a low-end device (isLowEnd). A touch-only screen
+ * above 2 device pixels per CSS pixel renders at most about 2 (0.65 of a 3x screen).
+ * Returns null otherwise.
  */
-export function chooseStartup({ mode, firstVisit, backend, coarseOnly = false, deviceMemory = NaN }) {
+export function chooseStartup({ mode, firstVisit, backend, fallback = false, coarseOnly = false, deviceMemory = NaN, dpr = 1 }) {
   if (mode !== 'adaptive' || !firstVisit) return null;
-  const lowEnd = backend !== 'webgpu' || !!coarseOnly || (Number.isFinite(deviceMemory) && deviceMemory <= 4);
+  const lowEnd = isLowEnd({ backend, fallback, coarseOnly, deviceMemory });
+  const settings = { ...ADAPTIVE_DISPLAY };
+  if (coarseOnly && dpr > 2) settings['display.scaleMax'] = Math.max(0.5, Math.floor((2 / dpr) * 20) / 20);
   return {
     preset: lowEnd ? 'Performance' : 'Balanced',
-    settings: { ...ADAPTIVE_DISPLAY },
+    settings,
     notice: lowEnd ? LOW_END_NOTICE : null,
   };
 }

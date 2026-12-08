@@ -1,4 +1,4 @@
-// Plane mode (landscape/SPEC.md §8): a simple flight model for the Fun crafts over the
+// Plane mode (landscape/SPEC.md §8): a simple flight model for the three crafts over the
 // landscape (a plane, a bird and a jet, CRAFTS), their chase camera, the gamepad mapping and
 // the readout of the ground below. Pure module (no three.js, no DOM) so node --test drives it
 // directly. Every function reads the numbers of the state's craft (p.craft); PLANE is the plane.

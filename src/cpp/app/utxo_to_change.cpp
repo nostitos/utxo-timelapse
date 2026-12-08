@@ -300,6 +300,14 @@ TEST_CASE("utxo_to_change" * doctest::skip()) {
     auto jsonParser = simdjson::dom::parser();
 
     auto allBlockHeaders = buv::fetchAllBlockHeaders(cli);
+    // utxoToChangeEndHeight stops at an earlier block than the node's tip; the final checkpoint is then at that block.
+    if (cfg.utxoToChangeEndHeight > 0) {
+        if (cfg.utxoToChangeEndHeight >= allBlockHeaders.size()) {
+            throw std::runtime_error(fmt::format("utxoToChangeEndHeight {} is past the node's tip {}",
+                                                 cfg.utxoToChangeEndHeight, allBlockHeaders.size() - 1));
+        }
+        allBlockHeaders.resize(cfg.utxoToChangeEndHeight + 1);
+    }
 
     // Variables for checkpoint/resume
     uint32_t startBlockIndex = 0;

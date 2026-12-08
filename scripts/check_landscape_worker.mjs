@@ -1,17 +1,23 @@
 // Checks the landscape Worker (cloudflare/utxo-landscape-worker) against mock R2, Cache API and
 // static assets: dataset allowlist and byte ranges, conditional requests, edge caching, the
-// cell API's validation and empty rows, the row table, the guide's media and its film from R2,
-// owner data unpublished and published, and the headers on every response.
+// cell API's validation and empty rows, the transaction lookups against a stubbed mempool.space,
+// the row table, the guide's media and its film from R2, owner data unpublished and published,
+// and the headers on every response.
 //   node scripts/check_landscape_worker.mjs
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import worker, { parseRange, rowRange, contentSecurityPolicy, ROWS } from '../cloudflare/utxo-landscape-worker/src/index.js';
+import worker, { rowRange, contentSecurityPolicy, ROWS } from '../cloudflare/utxo-landscape-worker/src/index.js';
+import { dataLoader, POINTER_KEY } from '../cloudflare/utxo-landscape-worker/src/data.js';
+import { parseRange } from '../cloudflare/utxo-video-worker/src/r2_object.js';
 import { RELEASE } from '../cloudflare/utxo-landscape-worker/src/release.js';
+import { importMapHash } from '../landscape/tools/csp-hash.mjs';
 import { RELEASE as VIDEO_RELEASE } from '../cloudflare/utxo-video-worker/src/release.js';
 import { rowSatoshiRange } from '../cloudflare/utxo-video-worker/src/mapping.js';
+import { encodeBlock } from '../landscape/web/replay/blk2.js';
 
 const ID = RELEASE.dataset.id;
 const P = 'landscape/' + ID + '/';
@@ -32,11 +38,24 @@ else {
   rowsBytes = new Uint8Array(t.buffer);
 }
 const chunk = new Uint8Array(64).map((_, i) => i);
+const snapshot = new Uint8Array(100);
+const sha = (b) => createHash('sha256').update(b).digest('hex');
+const CHUNK_KEY = 'landscape/blobs/' + sha(chunk);
+const SNAPSHOT_KEY = 'landscape/blobs/' + sha(snapshot);
+const MANIFEST = JSON.stringify({ format: 'utxo-landscape-1', snapshots: [{ file: 'snapshots/0000000.bin', sha256: sha(snapshot) }] });
+const CHUNKS = JSON.stringify({ chunks: [{ file: 'chunks/00001.bin', sha256: sha(chunk) }] });
+const OLD = RELEASE.retainedDatasetIds[0];
 const objects = new Map([
-  [P + 'manifest.json', enc.encode('{"format":"utxo-landscape-1"}')],
+  [P + 'manifest.json', enc.encode(MANIFEST)],
+  [P + 'chunks.json', enc.encode(CHUNKS)],
   [P + 'rows.bin', rowsBytes],
-  [P + 'chunks/00001.bin', chunk],
-  [P + 'snapshots/0000000.bin', new Uint8Array(100)],
+  [P + 'blocktimes-delta.bin', Uint8Array.of(169, 196, 225, 149, 9, 194, 194, 56)],
+  [CHUNK_KEY, chunk],
+  [SNAPSHOT_KEY, snapshot],
+  // A retained dataset lists the same chunk; its old per-dataset copy must never be served.
+  ['landscape/' + OLD + '/manifest.json', enc.encode(JSON.stringify({ snapshots: [] }))],
+  ['landscape/' + OLD + '/chunks.json', enc.encode(CHUNKS)],
+  ['landscape/' + OLD + '/chunks/00001.bin', new Uint8Array(64).fill(7)],
   ['explorer/v5/site/explorer.html', enc.encode('private')],
 ]);
 const r2 = { heads: 0, gets: 0 };
@@ -52,7 +71,8 @@ const VIDEO_BUCKET = {
     const b = objects.get(key);
     if (!b) return null;
     const part = opts && opts.range ? b.slice(opts.range.offset, opts.range.offset + opts.range.length) : b;
-    return { size: b.byteLength, httpEtag: etagOf(key), body: new Blob([part]).stream(), arrayBuffer: async () => part.slice().buffer };
+    return { size: b.byteLength, httpEtag: etagOf(key), body: new Blob([part]).stream(), arrayBuffer: async () => part.slice().buffer,
+      json: async () => JSON.parse(new TextDecoder().decode(part)) };
   },
 };
 const cacheStore = new Map();
@@ -122,10 +142,10 @@ async function check(name, fn) {
   passed++;
   console.log('PASS ' + name);
 }
-function securityHeadersOk(res, what) {
+function securityHeadersOk(res, what, mapHash = RELEASE.importMapHash) {
   const h = res.headers;
-  assert.equal(h.get('Content-Security-Policy'), contentSecurityPolicy(), what + ' CSP');
-  assert.ok(h.get('Content-Security-Policy').includes("'" + RELEASE.importMapHash + "'"), what + ' import map hash');
+  assert.equal(h.get('Content-Security-Policy'), contentSecurityPolicy(mapHash), what + ' CSP');
+  assert.ok(h.get('Content-Security-Policy').includes("'" + mapHash + "'"), what + ' import map hash');
   assert.ok(!h.get('Content-Security-Policy').includes('unsafe-inline') || /style-src 'self' 'unsafe-inline'/.test(h.get('Content-Security-Policy')), what + ' no inline scripts');
   assert.equal(h.get('Cross-Origin-Opener-Policy'), 'same-origin', what);
   assert.equal(h.get('Cross-Origin-Embedder-Policy'), 'require-corp', what);
@@ -150,7 +170,7 @@ await check('health, robots and the dataset index', async () => {
   assert.deepEqual(body.datasets.map((d) => d.id), [ID, ...RELEASE.retainedDatasetIds]);
 });
 
-await check('dataset objects: immutable, CORS, ETag, whole and HEAD', async () => {
+await check('dataset objects: immutable, CORS, ETag, whole and HEAD; compressible types for whole-file reads', async () => {
   const m = await req('/dataset/' + ID + '/manifest.json');
   assert.equal(m.status, 200);
   assert.equal(m.headers.get('Content-Type'), 'application/json');
@@ -160,13 +180,23 @@ await check('dataset objects: immutable, CORS, ETag, whole and HEAD', async () =
   assert.equal(m.headers.get('Accept-Ranges'), 'bytes');
   assert.equal(m.headers.get('ETag'), etagOf(P + 'manifest.json'));
   assert.equal(m.headers.get('X-Object-Size'), null);
-  assert.equal(await m.text(), '{"format":"utxo-landscape-1"}');
+  assert.equal(await m.text(), MANIFEST);
   securityHeadersOk(m, 'manifest');
   const head = await req('/dataset/' + ID + '/chunks/00001.bin', { method: 'HEAD' });
   assert.equal(head.status, 200);
   assert.equal(head.headers.get('Content-Length'), '64');
-  assert.equal(head.headers.get('Content-Type'), 'application/octet-stream');
+  // Chunks and the delta-coded block times carry a type Cloudflare compresses; snapshots, read in
+  // ranges, stay octet-stream.
+  assert.equal(head.headers.get('Content-Type'), 'application/x-protobuf');
   assert.equal((await bytes(head)).length, 0);
+  const delta = await req('/dataset/' + ID + '/blocktimes-delta.bin');
+  assert.equal(delta.status, 200);
+  assert.equal(delta.headers.get('Content-Type'), 'application/x-protobuf');
+  assert.equal((await bytes(delta)).length, 8);
+  const snap = await req('/dataset/' + ID + '/snapshots/0000000.bin', { headers: { Range: 'bytes=0-9' } });
+  assert.equal(snap.status, 206);
+  assert.equal(snap.headers.get('Content-Type'), 'application/octet-stream');
+  assert.equal((await req('/dataset/' + ID + '/rows.bin', { method: 'HEAD' })).headers.get('Content-Type'), 'application/octet-stream');
 });
 
 await check('byte ranges: closed, suffix, open, unsatisfiable, multiple', async () => {
@@ -196,7 +226,7 @@ await check('byte ranges: closed, suffix, open, unsatisfiable, multiple', async 
 
 await check('conditional requests and the edge cache', async () => {
   const url = '/dataset/' + ID + '/snapshots/0000000.bin';
-  const etag = etagOf(P + 'snapshots/0000000.bin');
+  const etag = etagOf(SNAPSHOT_KEY);
   const nm = await req(url, { headers: { 'If-None-Match': etag } });
   assert.equal(nm.status, 304);
   assert.equal(nm.headers.get('ETag'), etag);
@@ -220,6 +250,18 @@ await check('conditional requests and the edge cache', async () => {
   assert.equal(whole2.headers.get('Content-Length'), '100');
   assert.equal((await bytes(whole2)).length, 100);
   assert.deepEqual(r2, before2, 'a cached whole object needs no R2 call');
+});
+
+await check('shared files: snapshots and chunks come from landscape/blobs/<sha256> of the dataset\'s tables', async () => {
+  const cur = await req('/dataset/' + ID + '/chunks/00001.bin');
+  assert.deepEqual(await bytes(cur), chunk);
+  assert.equal(cur.headers.get('ETag'), etagOf(CHUNK_KEY));
+  const old = await req('/dataset/' + OLD + '/chunks/00001.bin');
+  assert.equal(old.status, 200);
+  assert.deepEqual(await bytes(old), chunk, 'a retained dataset reads the shared file, not its old copy');
+  for (const path of ['/dataset/' + ID + '/chunks/00002.bin', '/dataset/' + OLD + '/snapshots/0000000.bin']) {
+    assert.equal((await req(path)).status, 404, path + ' is not in that dataset\'s tables');
+  }
 });
 
 await check('dataset allowlist: unknown ids, files and traversal never reach R2', async () => {
@@ -279,8 +321,9 @@ await check('cell API: validation, empty rows, rate limit', async () => {
     assert.equal(res.status, 400, q);
     assert.match((await res.json()).error, /non-negative integers/);
   }
-  // The landscape is as wide as the bundled 2D release: one column per 64 blocks.
-  const col = await req('/api/landscape/cell?block=1&col=' + Math.ceil(VIDEO_RELEASE.numBlocks / 64) + '&row=1');
+  // The landscape is as wide as its dataset: one column per 64 blocks.
+  const cols = Math.ceil((RELEASE.dataset.tip + 1) / 64);
+  const col = await req('/api/landscape/cell?block=1&col=' + cols + '&row=1');
   assert.equal(col.status, 400);
   assert.equal((await col.json()).error, 'col outside the landscape');
   const row = await req('/api/landscape/cell?block=1&col=1&row=2072');
@@ -294,12 +337,107 @@ await check('cell API: validation, empty rows, rate limit', async () => {
   assert.equal(await e.text(), JSON.stringify({ col: 3, row: empty, blockRange: null, satRange: null, count: 0, utxos: [] }));
   assert.equal(e.headers.get('Cache-Control'), 'public, max-age=86400, s-maxage=86400');
   securityHeadersOk(e, 'cell');
+  // Only the validated query keys the cache: extra parameters, their order and blocks past the
+  // history reuse the entry the request above stored.
+  const entries = cacheStore.size;
+  for (const q of ['block=999999999&col=3&row=' + empty + '&a=1', 'row=' + empty + '&col=3&block=' + (VIDEO_RELEASE.numBlocks - 1) + '&b=2']) {
+    assert.equal((await req('/api/landscape/cell?' + q)).status, 200, q);
+  }
+  assert.equal(cacheStore.size, entries, 'no new cache entry');
+  // A column of the 3D dataset that the history does not reach yet: where the history ends, no scan.
+  const past = Math.ceil(VIDEO_RELEASE.numBlocks / 64);
+  if (past < cols) {
+    assert.ok(rowRange(minAmt, 1000), 'row 1000 holds amounts');
+    const before = { ...r2 };
+    const p = await req('/api/landscape/cell?block=999999999&col=' + past + '&row=1000');
+    assert.equal(p.status, 200);
+    const tip = VIDEO_RELEASE.numBlocks - 1;
+    assert.deepEqual(await p.json(), { col: past, row: 1000, block: tip, cutoffBlock: tip, blockRange: null,
+      satRange: rowRange(minAmt, 1000), count: 0, utxos: [] });
+    assert.deepEqual(r2, before, 'no history shard is read');
+  }
   let limited = 0;
   for (let i = 0; i < 30; i++) {
     const res = await req('/api/landscape/cell?block=1&col=3&row=' + empty, { headers: { 'CF-Connecting-IP': '203.0.113.9' } });
     if (res.status === 429) { limited++; assert.equal(res.headers.get('Retry-After'), '1'); }
   }
   assert.ok(limited >= 9 && limited <= 11, 'burst of 20 then limited: ' + limited);
+});
+
+await check('transaction API: validation, this dataset\'s tip, cache and rate limit', async () => {
+  const realFetch = globalThis.fetch;
+  const tip = RELEASE.dataset.tip;
+  const T = (c) => c.repeat(64);
+  const u64 = (v) => Array.from({ length: 8 }, (_, i) => Math.floor(v / 2 ** (8 * i)) % 256);
+  // One legacy transaction with outputs of 1,234 and 5,000 sat, in a block of its own.
+  const raw = Uint8Array.from([...new Array(80).fill(0), 1, 1, 0, 0, 0, 1, ...new Array(36).fill(0), 0, 255, 255, 255, 255,
+    2, ...u64(1234), 0, ...u64(5000), 0, 0, 0, 0, 0]);
+  // A coinbase in the dataset's last block, after the film's: one output spent there, one unspent;
+  // and one transaction a block later.
+  const upstream = {
+    ['/tx/' + T('a')]: { vin: [{ is_coinbase: true }], vout: [{ value: 625000000 }, { value: 0 }], status: { confirmed: true, block_height: tip } },
+    ['/tx/' + T('a') + '/outspends']: [{ spent: true, txid: T('b'), status: { confirmed: true, block_height: tip } }, { spent: false }],
+    ['/tx/' + T('c')]: { vin: [{ is_coinbase: true }], vout: [{ value: 1 }], status: { confirmed: true, block_height: tip + 1 } },
+    ['/tx/' + T('c') + '/outspends']: [{ spent: false }],
+    ['/block-height/' + tip]: T('e'),
+    ['/block/' + T('e') + '/raw']: raw,
+    ['/block/' + T('e') + '/txids']: [T('d')],
+  };
+  const calls = [];
+  globalThis.fetch = async (u) => {
+    const path = String(u).replace('https://mempool.space/api', '');
+    calls.push(path);
+    const a = upstream[path];
+    if (a === undefined) return new Response('not found', { status: 404 });
+    return new Response(a instanceof Uint8Array ? a : typeof a === 'string' ? a : JSON.stringify(a));
+  };
+  try {
+    for (const q of ['', '?txid=' + T('A'), '?txid=abc']) {
+      const res = await req('/api/landscape/tx' + q);
+      assert.equal(res.status, 400, q);
+      securityHeadersOk(res, 'tx 400');
+    }
+    for (const q of ['', '?height=1', '?height=-1&satoshi=5', '?height=1&satoshi=1.5']) assert.equal((await req('/api/landscape/txid' + q)).status, 400, q);
+    assert.equal(calls.length, 0, 'malformed queries never reach mempool.space');
+    const ip = { headers: { 'CF-Connecting-IP': '203.0.113.20' } };
+    const res = await req('/api/landscape/tx?txid=' + T('a'), ip);
+    assert.equal(res.status, 200);
+    securityHeadersOk(res, 'tx');
+    assert.equal(res.headers.get('Cache-Control'), 'public, max-age=2592000, s-maxage=2592000');
+    assert.ok(tip > VIDEO_RELEASE.numBlocks - 1, 'the dataset reaches past the film');
+    assert.deepEqual(await res.json(), { txid: T('a'), height: tip, coinbase: true, inputs: [], outputs: [
+      { vout: 0, satoshi: 625000000, spent: { txid: T('b'), height: tip } }, { vout: 1, satoshi: 0, spent: null }] },
+    'a transaction and a spend in the dataset\'s last block are in reach');
+    // Without the spenders: the outputs carry no 'spent', the answer says partial, and outspends are not asked.
+    const before = calls.length;
+    const part = await req('/api/landscape/tx?txid=' + T('a') + '&spends=0', ip);
+    assert.deepEqual(await part.json(), { txid: T('a'), height: tip, coinbase: true, inputs: [], outputs: [{ vout: 0, satoshi: 625000000 }, { vout: 1, satoshi: 0 }], partial: true });
+    assert.ok(!calls.slice(before).some((c) => c.endsWith('/outspends')), 'spends=0 never asks for the spenders');
+    const asked = calls.length;
+    for (let i = 0; i < 6; i++) assert.equal((await req('/api/landscape/tx?txid=' + T('a') + '&x=' + i, ip)).status, 200, 'cached ' + i);
+    assert.equal(calls.length, asked, 'cached answers never reach mempool.space and spend no token');
+    const late = await req('/api/landscape/tx?txid=' + T('c'), ip);
+    assert.equal(late.status, 404);
+    assert.match((await late.json()).error, /after the latest block of this landscape/);
+    // A burst of 30: the two lookups above and 28 more, then limited.
+    for (let i = 0; i < 28; i++) assert.equal((await req('/api/landscape/tx?txid=' + T('c'), ip)).status, 404, 'in the burst ' + i);
+    const limited = await req('/api/landscape/tx?txid=' + T('c'), ip);
+    assert.equal(limited.status, 429);
+    assert.equal(limited.headers.get('Retry-After'), '1');
+    const found = await req('/api/landscape/txid?height=' + tip + '&satoshi=5000', { headers: { 'CF-Connecting-IP': '203.0.113.21' } });
+    assert.equal(found.status, 200);
+    assert.deepEqual(await found.json(), { height: tip, satoshi: 5000, matches: [{ txid: T('d'), vout: 1 }], ambiguous: false },
+      'an output created after the film\'s last block can be traced');
+    // A var sets a bucket: TX_RATE "1,2" lets two uncached lookups through, then limits.
+    env.TX_RATE = '1,2';
+    const slow = { headers: { 'CF-Connecting-IP': '203.0.113.22' } };
+    const got = [];
+    for (let i = 0; i < 3; i++) got.push((await req('/api/landscape/tx?txid=' + T('c'), slow)).status);
+    delete env.TX_RATE;
+    assert.deepEqual(got, [404, 404, 429], 'the var TX_RATE sets the lookup bucket');
+  } finally {
+    globalThis.fetch = realFetch;
+  }
 });
 
 await check('static app: headers, cache policy, 404 and 304 pass through', async () => {
@@ -339,6 +477,45 @@ await check('explicit explorer entry serves the app shell and canonicalizes trai
     assert.equal(redirect.headers.get('Location'), '/explorer?webgl=1');
     assert.equal(redirect.headers.get('Cache-Control'), 'no-store');
   }
+});
+
+await check('app files: the shell names them by content hash, kept as immutable', async () => {
+  const HASH = '0123456789abcdef';
+  const shell = ASSET_FILES['/'];
+  ASSET_FILES['/app-hash.txt'] = ['text/plain; charset=utf-8', HASH + '\n'];
+  ASSET_FILES['/'] = ['text/html; charset=utf-8', readFileSync(new URL('../landscape/web/index.html', import.meta.url), 'utf8')];
+  try {
+    const w = await workerWith(RELEASE.owners, RELEASE.retainedOwnersIds); // a fresh isolate reads the hash
+    for (const path of ['/', '/explorer']) {
+      const html = await req(path, { headers: { 'If-None-Match': '"a1"' } }, w);
+      assert.equal(html.status, 200, path + ': never a 304 of a copy that names other files');
+      assert.equal(html.headers.get('ETag'), null);
+      assert.equal(html.headers.get('Cache-Control'), 'no-cache');
+      const text = await html.text();
+      securityHeadersOk(html, path, importMapHash(text)); // the rewritten map's own hash
+      for (const f of ['entry.js', 'app.css', 'fonts/fonts.css']) assert.ok(text.includes('"/app/' + HASH + '/' + f + '"'), path + ' names ' + f);
+      assert.ok(text.includes('"three": "/app/' + HASH + '/vendor/three/three.webgpu.js"'), path + ' import map');
+      assert.ok(text.includes('<html data-release="' + RELEASE.version + '" lang="en">'), path + ' names its release');
+      assert.ok(!/(?:src|href)="\.\/(?:entry\.js|app\.css|fonts\/)|"\.\/vendor\//.test(text), path + ': no relative app file left');
+    }
+    const js = await req('/app/' + HASH + '/main.js', {}, w);
+    assert.equal(js.status, 200);
+    assert.equal(assetRequests.at(-1).path, '/main.js');
+    assert.equal(js.headers.get('Cache-Control'), 'public, max-age=31536000, immutable');
+    assert.equal(js.headers.get('Cross-Origin-Resource-Policy'), 'same-origin');
+    securityHeadersOk(js, 'app file');
+    const older = await req('/app/fedcba9876543210/main.js', {}, w);
+    assert.equal(older.status, 200, "an older tab's hash gets today's file");
+    assert.equal(older.headers.get('Cache-Control'), 'public, max-age=0, must-revalidate');
+    for (const path of ['/app/' + HASH + '/guide/guide.js', '/app/' + HASH + '/dev/x.js', '/app/' + HASH + '/.assetsignore', '/app/' + HASH + '/missing.js']) {
+      assert.equal((await req(path, {}, w)).status, 404, path);
+    }
+  } finally {
+    delete ASSET_FILES['/app-hash.txt'];
+    ASSET_FILES['/'] = shell;
+  }
+  // Without app-hash.txt (the isolate above found none), the shell stays as it is.
+  assert.equal(await (await req('/')).text(), '<!doctype html>');
 });
 
 const MP4 = '/guide/assets/clips/sample.mp4';
@@ -505,7 +682,8 @@ async function workerWith(owners, retainedOwnersIds) {
   writeFileSync(join(dir, 'release.js'), 'import { RELEASE as REAL } from ' + JSON.stringify(new URL('release.js', src).href) + ';\n' +
     'export const RELEASE = Object.freeze({ ...REAL, owners: ' + (owners ? 'Object.freeze(' + JSON.stringify(owners) + ')' : 'null') +
     ', retainedOwnersIds: Object.freeze(' + JSON.stringify(retainedOwnersIds) + ') });\n');
-  const code = readFileSync(new URL('index.js', src), 'utf8').replaceAll("from '../../", "from '" + new URL('../../', src).href);
+  const code = readFileSync(new URL('index.js', src), 'utf8').replaceAll("from '../../", "from '" + new URL('../../', src).href)
+    .replace("from './data.js'", "from '" + new URL('data.js', src).href + "'");
   writeFileSync(join(dir, 'index.js'), code);
   const loaded = (await import(pathToFileURL(join(dir, 'index.js')).href)).default;
   rmSync(dir, { recursive: true, force: true });
@@ -591,6 +769,117 @@ await check('owner allowlist: unknown ids, files and traversal never reach R2', 
   }
   assert.equal((await req('/dataset/' + OWNER + '/owners.json', {}, published)).status, 404, 'owner ids are not dataset ids');
   assert.deepEqual(r2, before);
+});
+
+// The R2 pointer landscape/current.json (src/data.js), written by scripts/landscape_node_update.py.
+const NEXT_TIP = RELEASE.dataset.tip + 4000;
+const NEXT = 'd' + NEXT_TIP + '-20261205';
+const pointer = (serial, id = NEXT, tip = NEXT_TIP, retained = [ID]) =>
+  ({ format: 'utxo-landscape-current-1', serial, updatedUtc: '2026-12-05T00:00:00Z', dataset: { id, tip }, retainedDatasetIds: retained });
+
+await check('pointer loader: absent, valid, cached for a minute, last good kept on errors', async () => {
+  let clock = 0;
+  let reads = 0;
+  let stored = null;
+  const bucket = { async get(key) {
+    assert.equal(key, POINTER_KEY);
+    reads++;
+    if (stored instanceof Error) throw stored;
+    return stored === null ? null : { json: async () => (typeof stored === 'string' ? JSON.parse(stored) : stored) };
+  } };
+  const load = dataLoader(RELEASE, { now: () => clock });
+  const e = { VIDEO_BUCKET: bucket };
+  let d = await load(e);
+  assert.deepEqual([d.dataset.id, d.serial, d.cacheTag], [ID, 0, RELEASE.version], 'no pointer: release.js');
+  assert.deepEqual(d.datasetIds, [ID, ...RELEASE.retainedDatasetIds]);
+  stored = pointer(1);
+  clock = 59000;
+  assert.equal((await load(e)).dataset.id, ID, 'read at most once a minute');
+  assert.equal(reads, 1);
+  clock = 60001;
+  d = await load(e);
+  assert.deepEqual(d.dataset, { id: NEXT, tip: NEXT_TIP });
+  assert.equal(d.cacheTag, RELEASE.version + '~' + NEXT);
+  assert.deepEqual(d.datasetIds, [NEXT, ID, ...RELEASE.retainedDatasetIds], 'every release.js dataset stays servable, once');
+  for (const bad of ['{', { ...pointer(2), format: 'x' }, pointer(0), pointer(3, 'd1-20261205', 2), pointer(4, NEXT, NEXT_TIP, ['../x']), new Error('R2 down')]) {
+    stored = bad;
+    clock += 60001;
+    assert.equal((await load(e)).dataset.id, NEXT, 'the last good pointer keeps serving: ' + JSON.stringify(bad && bad.message || bad).slice(0, 60));
+    const n = reads;
+    clock += 4000;
+    await load(e);
+    assert.equal(reads, n, 'no retry within 5 s');
+    clock += 1001;
+    await load(e);
+    assert.equal(reads, n + 1, 'retried after 5 s');
+  }
+  const fresh = dataLoader(RELEASE, { now: () => clock });
+  assert.equal((await fresh({ VIDEO_BUCKET: bucket })).dataset.id, ID, 'an error before any pointer serves release.js');
+  stored = null;
+  clock += 60001;
+  assert.equal((await load(e)).dataset.id, ID, 'removing the pointer returns to release.js');
+});
+
+await check('pointer in the Worker: index, dataset files, cell and lookup tip follow it', async () => {
+  const NP = 'landscape/' + NEXT + '/';
+  objects.set(NP + 'manifest.json', enc.encode(MANIFEST));
+  objects.set(NP + 'chunks.json', enc.encode(CHUNKS));
+  objects.set(NP + 'rows.bin', rowsBytes);
+  objects.set(POINTER_KEY, enc.encode(JSON.stringify(pointer(7))));
+  try {
+    const w = await workerWith(RELEASE.owners, RELEASE.retainedOwnersIds); // a fresh isolate reads the pointer
+    const body = await (await req('/dataset/index.json', {}, w)).json();
+    assert.equal(body.version, RELEASE.version);
+    assert.deepEqual(body.current, { id: NEXT, url: '/dataset/' + NEXT + '/', tip: NEXT_TIP });
+    assert.deepEqual(body.datasets.map((d) => d.id), [NEXT, ID, ...RELEASE.retainedDatasetIds]);
+    for (const id of [NEXT, ID]) assert.equal((await req('/dataset/' + id + '/manifest.json', {}, w)).status, 200, id);
+    assert.equal((await req('/dataset/' + NEXT + '/chunks/00001.bin', {}, w)).status, 200, 'shared chunk');
+    assert.equal((await req('/dataset/d1-20261205/manifest.json', {}, w)).status, 404, 'an id neither names');
+    const col = Math.ceil((RELEASE.dataset.tip + 1) / 64); // past release.js's tip, within the pointer's
+    const empty = 2071;
+    assert.equal((await req('/api/landscape/cell?block=1&col=' + col + '&row=' + empty)).status, 400, 'release.js tip');
+    const cell = await req('/api/landscape/cell?block=1&col=' + col + '&row=' + empty, {}, w);
+    assert.equal(cell.status, 200, 'pointer tip');
+    assert.ok([...cacheStore.keys()].some((k) => k.includes('col=' + col) && k.endsWith('__release=' + RELEASE.version + '~' + NEXT)), 'cached under the dataset');
+    assert.equal((await req('/api/landscape/cell?block=1&col=' + Math.ceil((NEXT_TIP + 1) / 64) + '&row=' + empty, {}, w)).status, 400, 'past the pointer tip');
+  } finally {
+    objects.delete(POINTER_KEY);
+  }
+});
+
+await check('pointer in the Worker: a transaction past release.js\'s tip is dated from the pointer dataset\'s change log', async () => {
+  // Block H, after release.js's tip, spends 5000 sat created in block 1000 and 900 sat created in 1700.
+  const H = RELEASE.dataset.tip + 10;
+  const blob = encodeBlock(H, [[-5000, 1000], [-900, 1700], [3000, H]]);
+  const NP = 'landscape/' + NEXT + '/';
+  objects.set(NP + 'chunks.json', enc.encode(JSON.stringify({ chunks: [
+    { file: 'chunks/00001.bin', firstBlock: 0, lastBlock: H - 1, sha256: sha(chunk) },
+    { file: 'chunks/00002.bin', firstBlock: H, lastBlock: NEXT_TIP, sha256: sha(blob) }] })));
+  objects.set('landscape/blobs/' + sha(blob), blob);
+  objects.set(POINTER_KEY, enc.encode(JSON.stringify(pointer(8))));
+  const T = (c) => c.repeat(64);
+  const upstream = {
+    ['/tx/' + T('f')]: { status: { confirmed: true, block_height: H }, vout: [{ value: 3000 }],
+      vin: [{ txid: T('1'), vout: 0, prevout: { value: 5000 } }, { txid: T('2'), vout: 1, prevout: { value: 900 } }] },
+    ['/tx/' + T('f') + '/outspends']: [{ spent: false }],
+  };
+  const calls = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (u) => {
+    const path = String(u).replace('https://mempool.space/api', '');
+    calls.push(path);
+    return path in upstream ? Response.json(upstream[path]) : new Response('not found', { status: 404 });
+  };
+  try {
+    const w = await workerWith(RELEASE.owners, RELEASE.retainedOwnersIds); // a fresh isolate reads the pointer
+    const res = await req('/api/landscape/tx?txid=' + T('f'), { headers: { 'CF-Connecting-IP': '203.0.113.30' } }, w);
+    assert.equal(res.status, 200);
+    assert.deepEqual((await res.json()).inputs.map((i) => i.height), [1000, 1700], 'the change log dates both inputs');
+    assert.deepEqual(calls.sort(), ['/tx/' + T('f'), '/tx/' + T('f') + '/outspends'], 'no input is looked up one by one');
+  } finally {
+    globalThis.fetch = realFetch;
+    objects.delete(POINTER_KEY);
+  }
 });
 
 console.log(passed + ' checks passed');

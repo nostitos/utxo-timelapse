@@ -50,7 +50,7 @@ function chart(points, { start, end, label, firstLabel, lastLabel, sampled = fal
 }
 
 export function createInspector({
-  container, marker, replay, grid, rows, blocktimes, axis, explorerBase, camera, canvas, heightAt, onClose, onSelect, onShare,
+  container, marker, replay, grid, rows, blocktimes, axis, explorerBase, camera, canvas, heightAt, onClose, onSelect, onShare, onTrace = null,
   link2d = (block, x, y) => explorerBase + '/?block=' + block + '&x=' + x + '&y=' + y, local = true, owners = () => null,
 }) {
   let sel = null;
@@ -72,6 +72,11 @@ export function createInspector({
   container.addEventListener('click', (e) => {
     if (e.target.closest('[data-close]')) return api.close();
     if (e.target.closest('[data-share-cell]')) return onShare?.();
+    const trace = e.target.closest('[data-trace]');
+    if (trace) {
+      const [created, sat] = trace.dataset.trace.split(':').map(Number);
+      return void onTrace?.(created, sat);
+    }
     const t = e.target.closest('[data-tab]');
     const more = e.target.closest('[data-show-all]');
     if (t) { tab = t.dataset.tab; showAll = false; render(); }
@@ -170,7 +175,9 @@ export function createInspector({
         // One amount band per table: share a unit and retain exact satoshi precision.
         const big = u.sat >= 1e8;
         const amount = big ? (u.sat / 1e8).toLocaleString('en-US', { maximumFractionDigits: 8 }) : fmtInt(u.sat);
-        html += '<tr class="in-output-row"><td class="in-amount" title="' + satsText(u.sat) + ' · ' + btcText(u.sat) + '"><span class="in-cell-main">' + amount + '</span><small>' + (big ? 'BTC' : 'sats') + '</small></td>' +
+        // Trace opens the transaction that created this output (ui/tx.js).
+        const trace = onTrace ? '<button type="button" class="in-trace" data-trace="' + u.created + ':' + u.sat + '" aria-label="Open the transaction that created this output">Trace</button>' : '';
+        html += '<tr class="in-output-row"><td class="in-amount" title="' + satsText(u.sat) + ' · ' + btcText(u.sat) + '"><span class="in-cell-main">' + amount + '</span><small>' + (big ? 'BTC' : 'sats') + trace + '</small></td>' +
           '<td class="in-created">' + dateCell(created, u.created) + '</td>' +
           '<td class="in-spent ' + (spent ? 'later' : 'ok') + '">' + (spent ? dateCell(ended, u.spent) : '<span class="in-cell-main">Unspent</span><small title="No spend through block ' + fmtInt(res.cutoffBlock) + ' · ' + escapeHtml(res.cutoffDate || '') + '">to date</small>') + '</td>' +
           '<td class="in-held" title="' + escapeHtml(heldHint) + '"><span class="in-cell-main">' + escapeHtml(held.label) + '</span><small>' + (spent ? fmtInt(held.blocks) + ' blk' : 'at selection') + '</small></td></tr>';
@@ -185,12 +192,17 @@ export function createInspector({
   function historyHtml(res, block) {
     if (!res) return '<section class="in-sec"><p class="in-muted">Loading output history\u2026</p></section>';
     if (res.error || res.offline) return '<section class="in-sec"><p class="in-warn">' + (res.offline ? 'History is unavailable. Replay totals remain available.' : escapeHtml(res.error)) + '</p></section>';
-    if (!res.blockRange) return '<section class="in-sec"><p class="in-muted">No integer amount maps to this row, so it never holds outputs.</p></section>';
+    if (!res.blockRange) {
+      const end = res.cutoffBlock;
+      if (Number.isInteger(end) && columnBlocks(grid, sel.col)[0] > end) return '<section class="in-sec"><p class="in-muted">History ends at block ' + fmtInt(end) + ' \u00b7 ' + escapeHtml(res.cutoffDate || day(blocktimes, end)) + ', before these blocks. Replay totals remain available.</p></section>';
+      return '<section class="in-sec"><p class="in-muted">No integer amount maps to this row, so it never holds outputs.</p></section>';
+    }
     const count = res.count, still = res.stillUnspent, later = count - still;
     const cutoff = Number.isInteger(res.cutoffBlock) ? res.cutoffBlock : null;
     const timeline = survivalTimeline(res, block);
     let html = '<section class="in-sec in-history">';
-    if (block !== (workerAt?.block ?? replay.block) || block !== replay.block) html += '<p class="in-warn" role="status">History shown at block ' + fmtInt(block) + '. Pause playback to refresh.</p>';
+    if (block === cutoff && replay.block > cutoff) html += '<p class="in-warn" role="status">History shown at block ' + fmtInt(block) + ', where the history index ends.</p>';
+    else if (block !== (workerAt?.block ?? replay.block) || block !== replay.block) html += '<p class="in-warn" role="status">History shown at block ' + fmtInt(block) + '. Pause playback to refresh.</p>';
     html += '<div class="in-flow" aria-label="' + fmtInt(count) + ' unspent at block ' + fmtInt(block) + ', ' + fmtInt(later) + ' spent later, ' + fmtInt(still) + ' still unspent in the latest history"><span><strong>' + fmtInt(count) + '</strong> at selection</span><span aria-hidden="true">\u2192</span><span><strong>' + fmtInt(later) + '</strong> spent later</span><span aria-hidden="true">\u2192</span><span><strong>' + fmtInt(still) + '</strong> remain</span></div>';
     html += '<p class="in-cutoff">' + (cutoff == null ? 'Latest history block not supplied by this index' : 'History through block ' + fmtInt(cutoff) + ' \u00b7 ' + escapeHtml(res.cutoffDate || day(blocktimes, cutoff))) + '</p>';
     const lifetime = populationTimeline(res, block);
@@ -230,7 +242,7 @@ export function createInspector({
     }
     if (res?.blockRange && !res.error) html += metric('Value still unspent', btcText(res.liveUnspentSat)) + metric('Total created value', btcText(res.liveSat + res.pastSat)) + metric('Median lifespan', res.medianStay >= 0 ? fmtInt(res.medianStay) + ' blocks \u00b7 approximately ' + fmtAge(res.medianStay) : '\u2014');
     html += '</dl>';
-    if (res?.offline && local) html += '<p class="in-muted">Start the native explorer from the repository root:</p><pre>./build_local/buv -ns -tc=utxo_explorer \\\n  -cfg=configs/buv_explorer.json -port=12989</pre>';
+    if (res?.offline && local && explorerBase !== location.origin) html += '<p class="in-muted">Start the native explorer from the repository root:</p><pre>./build_local/buv -ns -tc=utxo_explorer \\\n  -cfg=configs/buv_explorer.json -port=12989</pre>';
     return disclosure('details', 'Rendering &amp; data details', html, 'in-sec');
   }
 
@@ -306,7 +318,8 @@ export function createInspector({
 
   const api = {
     get isOpen() {
-      return !container.hidden;
+      // A transaction's card can hold the same panel (ui/tx.js): open means a cell is shown.
+      return !!sel && !container.hidden;
     },
     get current() {
       return current;
