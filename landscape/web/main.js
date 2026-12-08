@@ -227,7 +227,7 @@ export async function startApp(deps = null, { query = new URLSearchParams(locati
         document.body.classList.toggle('flight', mode === 'flight');
         document.body.classList.toggle('plane', mode === 'plane');
         applyDetail(mode);
-        if (timeline) timeline.setFly(mode === 'flight');
+        if (timeline) timeline.setFly(mode !== 'map');
         // Called inside the key press or click that takes off, so the browser lets the sound start.
         if (mode === 'plane') planeSound.start();
         else planeSound.stop();
@@ -249,7 +249,7 @@ export async function startApp(deps = null, { query = new URLSearchParams(locati
       rows: replay.rows, blocktimes: replay.blocktimes, settings: store, sound: planeSound,
     });
 
-    // ---- Fun: crafts and Stack sats (ui/fun-menu.js, ui/stack-sats.js) ------------------------
+    // ---- Fly menu: crafts and Stack sats (ui/fun-menu.js, ui/stack-sats.js) -------------------
     const funData = loadFun();
     controls.setCraft(funData.craft);
     const game = createStackSats({ rows: replay.rows });
@@ -261,6 +261,7 @@ export async function startApp(deps = null, { query = new URLSearchParams(locati
       onCraft: (id) => setCraft(id),
       onPlay: (kind) => {
         if (kind === 'stack-sats') startRun();
+        else if (kind === 'camera') controls.setMode('flight');
         else if (controls.mode !== 'plane') controls.setMode('plane');
       },
     });
@@ -512,10 +513,13 @@ export async function startApp(deps = null, { query = new URLSearchParams(locati
       onSettings: () => togglePanel(),
       onHelp: () => help.toggle(),
       onFollow: () => setFollow(!follow.active),
-      onFly: touchOnly ? null : () => controls.toggleFlight(),
-      onFun: touchOnly ? null : () => {
-        // The menu needs the cursor: land first, as G, P and H do.
-        if (controls.mode === 'plane') controls.setMode('map');
+      onFly: touchOnly ? null : () => {
+        // Lit while flying: a click lands. In map mode it opens the Fly menu.
+        if (controls.mode !== 'map') {
+          funMenu.close();
+          controls.setMode('map');
+          return;
+        }
         placesMenu.close();
         ownersMenu.close();
         funMenu.toggle();

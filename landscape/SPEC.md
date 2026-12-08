@@ -742,7 +742,7 @@ overlay; ui_shell ← camera.*, `display.legend/minimap/hud`.
 `index.html` provides the import map, `<canvas id="view">`, and containers
 `#labels`, `#overlay`, `#hud`, `#timeline`, `#panel`, `#minimap`, `#inspector`, `#hover`,
 `#legend`, `#toast`, `#share` (the share dialog), and for plane mode `#plane-nose`, `#planehud`, `#funpops`, `#planekeys`,
-`#fun` (the Fun menu) and `#funcard` (the Stack sats end card). `main.js` creates the settings store, replay client and view,
+`#fun` (the Fly menu) and `#funcard` (the Stack sats end card). `main.js` creates the settings store, replay client and view,
 wires frames → view, settings → consumers, and runs the rAF loop:
 follow tip → controls → playback → `view.update` → (`replay.setTiles` when desired tiles change) →
 `view.render`. `?webgl=1` forces WebGL2. URL hash keeps
@@ -755,6 +755,14 @@ leaves a quality or device setting named by an older link to the device. A first
 at the adaptive quality even when it arrives through a link.
 Without `b`, the app opens at the latest snapshot at least 1,008 blocks (about a week)
 before the tip, so Play has blocks to play (`defaultStartBlock` in `ui/playback.js`).
+
+Timeline (`ui/timeline.js`, `#timeline`, 76 px): two rows. The scrubber with the halving marks
+spans the whole width; under it the transport, the speed menu, the block and UTC date field and
+Follow sit at the left, and Places, Owners, Fly and Share (icon and label) and Sound, Settings
+and Help (icons) at the right. Sound shows a crossed speaker while off. Below 1,140 px the field
+drops the date (the HUD keeps it), below 981 px the 1,008-block steps go, and below 940 px the
+buttons show icons only. Phones show icons only: in portrait (100 px) Follow and Share sit at the
+scrubber's tip end and the other buttons below it; in landscape (56 px) everything is one row.
 
 Cell inspector: one exact L0 cell is the primary scope, with selected-block count and
 satoshi value, a secondary BTC conversion, and a compact verification badge only when
@@ -785,10 +793,10 @@ use the same restoration path; opening/closing the inspector updates the cell in
 Navigation: map mode (left-drag pans keeping the grabbed point under the cursor;
 right-drag or Shift-drag orbits the point under the cursor; wheel/pinch zooms toward the
 cursor; double-click flies there; arrows pan, Q/E rotate, PageUp/PageDown tilt), flight
-mode (F or the timeline's Fly button, `aria-pressed` while on; pointer lock, mouse look, WASD,
+mode (F or Camera in the timeline's Fly menu; pointer lock, mouse look, WASD,
 E/Q up/down, Shift 4×, wheel sets speed, speed scales with height above terrain; collision
-keeps the camera above the surface) and plane mode (T or the timeline's Fun menu; neither the
-Fly nor the Fun button on touch-only devices). Plane mode flies one of three crafts, the plane,
+keeps the camera above the surface) and plane mode (T or the Fly menu; no Fly button on
+touch-only devices). Plane mode flies one of three crafts, the plane,
 the bird or the jet (`CRAFTS` in `ui/plane.js`; models in `render/plane-model.js`), all with
 the same flight model and their own numbers (table below). The plane banks to
 turn: sideways stick rolls the plane (80°/s, bank up to 75°) and the bank turns it, at
@@ -830,11 +838,12 @@ move, cell change or mode change shows it again, and nothing is saved. Picking r
 once a frame on pointer moves and every 100 ms for a still pointer, so camera moves and playback
 keep it current.
 
-Fun (`ui/fun-menu.js`, timeline button `data-act="fun"`, `aria-haspopup`; it lands first in
-plane mode, as G/P/H do): a popover with a Craft column (Plane "Steady; banks to turn", Bird
+Fly menu (`ui/fun-menu.js`, timeline button `data-act="fly"`, `aria-haspopup`, `aria-pressed`
+while the camera or a craft flies; a click then lands instead of opening the menu): a popover
+with a Craft column (Plane "Steady; banks to turn", Bird
 "Slow and nimble; flaps and hugs the ground", Jet "Fast and wide; afterburner"; `aria-pressed`,
-choosing keeps the menu open) and a Play column (Free flight, Stack sats with the craft's best
-stack). Play closes the menu and takes off inside the click. C cycles plane → bird → jet (in
+choosing keeps the menu open) and a Fly column (Free flight, Stack sats with the craft's best
+stack, Camera for flight mode). Each closes the menu and takes off inside the click. C cycles plane → bird → jet (in
 flight at the same pose, heading and throttle fraction, speed, bank and pitch clamped into the
 new craft's limits; refused during a run); the choice and the best runs are kept in
 localStorage `utxo-landscape-fun` (`ui/fun-store.js`, invalid data falls back to the
@@ -859,7 +868,7 @@ turbulence (0.71 and 1.93 Hz) on both, a faint two-tone whine (1,500–2,800 Hz 
 full throttle with boost.
 
 Stack sats (`ui/stack-sats.js`, pure; coins drawn by `render/coins.js`): Enter in plane mode,
-gamepad X or the Fun menu starts (or restarts) a 60 s run in the current craft; it steps once
+gamepad X or the Fly menu starts (or restarts) a 60 s run in the current craft; it steps once
 the takeoff ends; randomness comes from a generator seeded per run. Trails: a chain of 10
 coins ahead along the heading, 0.45 s of flight apart (0.7–6 units), the first 1.5 s of flight
 ahead (1.5–40 units) and up to 25° off the heading; each coin's turn changes by up to 3°
@@ -880,8 +889,8 @@ discs r 0.22, 0.05 thick, no shadow, Bitcoin orange with a ₿ face, spinning
 `#planehud` line starts with "Stack sats · m:ss · stack · n coins" and each coin pops "+amount"
 under it for 0.8 s. At 60 s the best for that craft is updated and `#funcard` shows the stack,
 the coins, "New best with the <craft>" or the best, and Again (Enter) / Land (Esc); it releases
-pointer lock without landing (`controls.releaseLock()`) and the craft flies on. Landing, Fly
-or Fun abandons a run without a score.
+pointer lock without landing (`controls.releaseLock()`) and the craft flies on. Landing or the
+Fly button abandons a run without a score.
 
 Follow tip (N or the timeline's Follow button, `aria-pressed`; also on touch devices,
 `ui/follow.js`): turning it on leaves the camera where it is. Every replay frame that changes
@@ -896,7 +905,7 @@ keeps the tip's speed and direction, glides to the new tip after a seek, and its
 equals the tip's. Map and flight mode follow; plane mode holds (re-anchors on every frame and replay
 frame), so landing never jumps.
 
-Sound (`ui/sound.js`; M or the timeline's Sound button between Fun and Places, `aria-pressed`
+Sound (`ui/sound.js`; M or the timeline's Sound button after Share, `aria-pressed`
 while on, also on touch devices): one switch for every sound, off by default and remembered in
 localStorage (`utxo-landscape-sound` = `on` | `off`; without it, the old plane switch
 `utxo-landscape-plane-sound` = `on` counts as on). Turning it on creates the one shared
@@ -942,7 +951,7 @@ raised to 1.5 times or the pause plus 50 ms, at most 0.4 s, then eases back towa
 to win it back, and one more than 10 ms beyond is tightened by up to a tenth. It runs at most
 0.2 s beyond the lead, so frames that arrive in a clump are spread out. Two 300 Hz high-passes, a
 peak limiter (−6 dB, 20:1) and a 1.1 master gain follow.
-Owners (`ui/owners-menu.js`, `#owners`; O or the timeline's Owners button between Places and Settings, shown
+Owners (`ui/owners-menu.js`, `#owners`; O or the timeline's Owners button between Places and Fly, shown
 once `/owners/index.json` names owner data): a checkbox per owner with its colour and the outputs and BTC
 it holds at the block (`meta.owners`). Owners holding under 1% of all the outputs in the owner data
 (owners.json `entities[].records`) share one row, Other exchanges, when at least two do (`ownerGroup`):
