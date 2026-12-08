@@ -1,4 +1,4 @@
-// Plane mode models (landscape/SPEC.md §8): the three Fun crafts flown by ui/plane.js, each a
+// Plane mode models (landscape/SPEC.md §8): the three crafts flown by ui/plane.js, each a
 // small procedural model built with a 0.8-unit wingspan and shown at its craft's modelScale.
 // The plane (about 320 triangles, flown at 0.4 units, about six columns) spins its propeller;
 // the bird (0.2 units) beats its hinged wings at flapRate and glides with them raised 8

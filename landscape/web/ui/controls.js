@@ -14,7 +14,7 @@
 // WASD, E/Q up/down, Shift 4x, wheel sets speed, speed scales with height above the
 // terrain, and collision keeps the camera above the surface. On touch, one finger looks
 // and two fingers fly (spread to go forward, drag to slide or climb).
-// Plane mode (T or the Fun menu, desktop only): the chosen craft (plane, bird or jet; setCraft,
+// Plane mode (T or the Fly menu, desktop only): the chosen craft (plane, bird or jet; setCraft,
 // also in flight) flies on from the view centre (ui/plane.js) and flies like a plane: the
 // mouse is a stick that springs back to the centre, sideways banks and the bank turns, up
 // raises the nose (Invert Y: back; A/D and the left/right arrows bank, up/down pitch), W/S set

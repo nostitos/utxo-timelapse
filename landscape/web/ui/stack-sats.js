@@ -1,4 +1,4 @@
-// Stack sats (landscape/SPEC.md §8), the Fun menu's game: a 60-second run in plane mode
+// Stack sats (landscape/SPEC.md §8), the Fly menu's game: a 60-second run in plane mode
 // collecting coins, each worth the amount of the row it floats over
 // (rowAmountRange(rows, row).min: the 50 BTC row pays 50 BTC, the 546 sat row 546 sat), so the
 // big coins are far back over the whale rows. The score is the stack in satoshis; best stacks

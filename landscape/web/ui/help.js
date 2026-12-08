@@ -45,7 +45,8 @@ const SECTIONS = [
     [['PgUp', 'PgDn'], 'Tilt'],
   ]],
   ['Fly', [
-    [['F', '~Fly button'], 'Enter or leave flight mode'],
+    [['~Fly button'], 'Fly the camera, a plane, a bird or a jet, or play Stack sats; while you fly the button is lit and lands'],
+    [['F'], 'Fly the camera: enter or leave flight mode'],
     [['~Mouse'], 'Look (drag when pointer lock is unavailable)'],
     [['W', 'A', 'S', 'D'], 'Fly; Shift for 4\u00d7'],
     [['E', 'Q'], 'Up and down'],
@@ -54,8 +55,7 @@ const SECTIONS = [
     [['I'], 'Inspect the cell at the crosshair'],
     [['Esc'], 'Back to map mode'],
   ]],
-  ['Fun', [
-    [['~Fun button'], 'Choose a plane, a bird or a jet; fly free or play Stack sats'],
+  ['Crafts', [
     [['T'], 'Take off from the centre of the view; T again lands in map mode'],
     [['C'], 'Next craft: plane, bird, jet (also in flight)'],
     [['Enter'], 'Stack sats: 60 s to follow coin trails and grab coins on the tallest columns, each worth its row\u2019s amount'],
@@ -81,7 +81,7 @@ function keyHtml(k) {
 
 /** touchFirst puts the touch gestures first (phones and tablets without a mouse). */
 export function createHelp(dialog, { touchFirst = false } = {}) {
-  // Touch-only devices have no plane mode (Fun), so its keys are left out there.
+  // Touch-only devices have no plane mode (Crafts), so its keys are left out there.
   const sections = SECTIONS.filter((s) => !(touchFirst && s[2] && s[2].flyOnly));
   const list = touchFirst ? [TOUCH, ...sections] : [...sections, TOUCH];
   // The Owners line appears once the site has owner data (setOwners).

@@ -503,7 +503,7 @@ const CHECKS = [
       L.controls.setPose({ x: Math.min(150, tip / 1000 - 40), y: 14, z: 120, yaw: -70, pitch: -14 }); await sleep(400); await idle();
       L.plane.setCraft('plane');
       L.sound.set(false);
-      const out = { funButton: !!document.querySelector('#timeline [data-act="fun"]') };
+      const out = { flyButton: !!document.querySelector('#timeline [data-act="fly"]') };
       key('KeyT', { key: 't' }); await sleep(50);
       out.modeAfterT = L.controls.mode;
       await takeoffDone();
@@ -595,7 +595,7 @@ const CHECKS = [
       out.afterLand = { mode: L.controls.mode, model: !!(L.plane.model && L.plane.model.visible), state: L.plane.state };
       return out;`,
     expect: (v) => [
-      ['Fun button in the timeline', v.funButton],
+      ['Fly button in the timeline', v.flyButton],
       ['T takes off (' + v.modeAfterT + ')', v.modeAfterT === 'plane' && v.tookOff],
       ['D banks before it turns: after 0.25 s, ' + v.bankFirst.bank.toFixed(1) + ' degrees of bank and ' + v.bankFirst.heading.toFixed(2) + ' of heading',
         v.bankFirst.bank > 5 && Math.abs(v.bankFirst.heading) < 1],
@@ -630,28 +630,34 @@ const CHECKS = [
     name: 'fly-button',
     shot: 'fly-button.png',
     script: `const btn = document.querySelector('#timeline [data-act="fly"]');
-      const fun = document.querySelector('#timeline [data-act="fun"]');
-      const out = { title: btn && btn.title, pressed0: btn && btn.getAttribute('aria-pressed'), fun: fun && { title: fun.title, popup: fun.getAttribute('aria-haspopup') } };
+      const out = { title: btn && btn.title, pressed0: btn && btn.getAttribute('aria-pressed'), popup: btn && btn.getAttribute('aria-haspopup'),
+        fun: !!document.querySelector('#timeline [data-act="fun"]') };
       key('KeyH', { key: 'h' }); await sleep(150);
       out.help = [...document.querySelectorAll('#help h3')].map((h) => h.textContent);
       L.ui.help.close(); await sleep(100);
       btn.click(); await sleep(150);
-      out.on = { mode: L.controls.mode, pressed: btn.getAttribute('aria-pressed'), crosshair: !document.getElementById('crosshair').hidden };
+      out.menu = { open: L.fun.open, plays: [...document.querySelectorAll('#fun [data-play]')].map((b) => b.dataset.play) };
+      document.querySelector('#fun [data-play="camera"]').click(); await sleep(150);
+      out.on = { mode: L.controls.mode, pressed: btn.getAttribute('aria-pressed'), crosshair: !document.getElementById('crosshair').hidden, open: L.fun.open };
       out.hashMode = new URLSearchParams(L.hash().slice(1)).get('mode');
       key('Escape', { key: 'Escape' }); await sleep(150);
       out.esc = { mode: L.controls.mode, pressed: btn.getAttribute('aria-pressed') };
       key('KeyF', { key: 'f' }); await sleep(150);
       out.f = { mode: L.controls.mode, pressed: btn.getAttribute('aria-pressed') };
+      btn.click(); await sleep(150);
+      out.land = { mode: L.controls.mode, pressed: btn.getAttribute('aria-pressed'), open: L.fun.open };
       out.frameError = L.frameError || null;
       return out;`,
     expect: (v) => [
-      ['the Fly button says what it does (' + v.title + ')', /^Fly: mouse to look, W A S D to move \(F\)$/.test(v.title || '') && v.pressed0 === 'false'],
-      ['clicking Fly enters flight mode, shown pressed, with the crosshair', v.on.mode === 'flight' && v.on.pressed === 'true' && v.on.crosshair],
+      ['one Fly button, which says what its menu holds (' + v.title + ')',
+        /^Fly: the camera, a plane, a bird or a jet, and Stack sats/.test(v.title || '') && v.pressed0 === 'false' && v.popup === 'true' && !v.fun],
+      ['Fly opens the menu: Free flight, Stack sats, Camera (' + v.menu.plays.join(', ') + ')', v.menu.open && v.menu.plays.join(' ') === 'free stack-sats camera'],
+      ['Camera closes the menu and enters flight mode, the button lit, with the crosshair', v.on.mode === 'flight' && v.on.pressed === 'true' && v.on.crosshair && !v.on.open],
       ['links made in flight mode keep it (mode=' + v.hashMode + ')', v.hashMode === 'flight'],
       ['Esc returns to map mode and releases the button', v.esc.mode === 'map' && v.esc.pressed === 'false'],
       ['F enters the same mode and presses the button', v.f.mode === 'flight' && v.f.pressed === 'true'],
-      ['a Fun button opens a menu (' + (v.fun && v.fun.title) + ')', !!v.fun && /^Fun: fly a plane, bird or jet/.test(v.fun.title) && v.fun.popup === 'true'],
-      ['help has Fly and Fun sections (' + v.help.join(', ') + ')', v.help.includes('Fly') && v.help.includes('Fun') && !v.help.includes('Plane')],
+      ['the lit Fly button lands without opening the menu', v.land.mode === 'map' && v.land.pressed === 'false' && !v.land.open],
+      ['help has Fly and Crafts sections (' + v.help.join(', ') + ')', v.help.includes('Fly') && v.help.includes('Crafts') && !v.help.includes('Fun')],
       ['no frame errors', v.frameError === null],
     ],
   },
@@ -742,7 +748,7 @@ const CHECKS = [
       await L.seek(inData(314000)); await idle();
       L.controls.setPose({ x: Math.min(150, tip / 1000 - 40), y: 14, z: 120, yaw: -70, pitch: -14 }); await sleep(400); await idle();
       const out = {};
-      document.querySelector('#timeline [data-act="fun"]').click(); await sleep(150);
+      document.querySelector('#timeline [data-act="fly"]').click(); await sleep(150);
       out.menu = { open: L.fun.open, crafts: [...document.querySelectorAll('#fun [data-craft]')].map((b) => b.dataset.craft + '=' + b.getAttribute('aria-pressed')),
         best: document.querySelector('#fun [data-play="stack-sats"] .pl-meta').textContent };
       document.querySelector('#fun [data-craft="bird"]').click(); await sleep(100);
@@ -801,7 +807,9 @@ const CHECKS = [
       document.querySelector('#fun').hidden = true;
       document.querySelector('#funcard [data-card="again"]').click(); await sleep(150);
       out.again = { active: L.plane.game.active, score: L.plane.game.state.score, card: L.fun.card, mode: L.controls.mode };
-      document.querySelector('#timeline [data-act="fun"]').click(); await sleep(150);
+      document.querySelector('#timeline [data-act="fly"]').click(); await sleep(150);
+      out.landed = { open: L.fun.open, mode: L.controls.mode, active: L.plane.game.active };
+      document.querySelector('#timeline [data-act="fly"]').click(); await sleep(150);
       out.menuInFlight = { open: L.fun.open, mode: L.controls.mode, active: L.plane.game.active,
         best: document.querySelector('#fun [data-play="stack-sats"] .pl-meta').textContent };
       L.fun.toggle();
@@ -832,7 +840,8 @@ const CHECKS = [
       ['the end card shows the stack and the new best, the craft flies on (' + v.card.text + ')',
         v.card.open && !v.card.active && v.card.mode === 'plane' && v.card.flying && /^Stack sats \u00b7 JetStacked /.test(v.card.text) && /New best with the Jet/.test(v.card.text) && !!v.card.best && v.card.best.sats > 0],
       ['Again restarts from zero', v.again.active && v.again.score === 0 && !v.again.card && v.again.mode === 'plane'],
-      ['the Fun button lands first and the menu shows the best', v.menuInFlight.open && v.menuInFlight.mode === 'map' && !v.menuInFlight.active && /^Best /.test(v.menuInFlight.best)],
+      ['the lit Fly button lands and ends the run; the next click opens the menu with the best',
+        !v.landed.open && v.landed.mode === 'map' && !v.landed.active && v.menuInFlight.open && v.menuInFlight.mode === 'map' && /^Best /.test(v.menuInFlight.best)],
       ['Enter does nothing in map mode', v.enterInMap === 'map'],
       ['Land returns to map mode, card closed, coins gone', v.land.mode === 'map' && !v.land.card && v.land.coins === 0 && !v.land.model],
       ['no frame errors', v.frameError === null],
