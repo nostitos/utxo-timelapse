@@ -58,8 +58,9 @@ more specific, this file wins.
   `/api/landscape/cell` (same JSON as §5's native endpoint, from the 2D explorer's history shards). The app
   decides online versus local in `landscape/web/ui/online.js`: online it reads `/dataset/index.json` for the
   current dataset URL, calls the cell API on its own origin, links the 2D view to
-  `https://bitcointimelapse.com/explorer` and starts a first visit at Balanced (Performance on WebGL2,
-  touch-only or low-memory devices) with auto resolution scaling. Local behaviour is unchanged. Changing the
+  `https://bitcointimelapse.com/explorer` and starts a first visit at Balanced (Performance on WebGL2, a
+  software WebGPU adapter, touch-only or low-memory devices; at most scale 0.65 on a 3× touch screen) with
+  auto resolution scaling. Local behaviour is unchanged. Changing the
   inline import map in `index.html` requires the new CSP hash in the Worker's `release.js`
   (`node landscape/tools/csp-hash.mjs --check`).
 
@@ -161,6 +162,8 @@ All integers little-endian. Written by `landscape_build`; `manifest.json` last
 manifest.json
 rows.bin                 2072 × float64: minAmt[r] = smallest integer amount a ≥ 1 with row(a) ≤ r
 blocktimes.bin           numBlocks × u32: block timestamp (BUVHIST1 blockTimes, via header offsets)
+blocktimes-delta.bin     the same times, numBlocks × varuint zigzag(time[h] − time[h−1]), time[−1] = 0
+                         (datasets built since November 2026; readers use it when files.blocktimesDelta names it)
 chunks.json              chunk table
 chunks/00000.bin …       exact copies of consecutive BLK2 records, block-aligned, ≤ 4 MiB each
 snapshots/0000000.bin …  BUVLSN1 snapshots, file name = 7-digit block height
@@ -186,7 +189,8 @@ alone for exactness.
            "whiteHotTailMinSatoshi": 1000000000, "epochBlocks": 105000,
            "epochRatio": 0.5, "epochTransitionBlocks": 120},
   "weightThresholdSatoshi": 500000000,
-  "files": {"rows": "rows.bin", "blocktimes": "blocktimes.bin", "chunks": "chunks.json"},
+  "files": {"rows": "rows.bin", "blocktimes": "blocktimes.bin", "blocktimesDelta": "blocktimes-delta.bin",
+            "chunks": "chunks.json"},
   "chunkBytesTarget": 4194304,
   "snapshotIntervalBytes": 16777216,
   "snapshots": [{"block": 0, "file": "snapshots/0000000.bin", "bytes": 0,
@@ -283,6 +287,10 @@ zero-amount outputs are not recorded. A short record can only be held at B if cr
 (B − shortLife, B], so a block needs long.bin and at most two chunks. After the owner tip nothing
 is held. Every record's creation and spend is a change of the dataset's BLK2 log
 (`landscape/tools/owners-check.mjs` checks it).
+
+Type data (`/types/<id>/`, `serve.mjs --types DIR`, pipeline in docs/landscape-types.md) is the same
+files with a type as each entity: per coinjoin protocol its new entrants (`<protocol>-in`, outside
+coins a coinjoin spends), its mixed outputs (`<protocol>`) and its change (`<protocol>-change`).
 
 
 ## 5. Worker and client protocol
@@ -405,7 +413,8 @@ path-traversal protection, `Cross-Origin-Opener-Policy: same-origin` and
 `Cross-Origin-Embedder-Policy: require-corp`, immutable caching for `/dataset/` binaries and
 `no-cache` for app files.
 
-Cell inspection API (native explorer, port 12989):
+Cell inspection API. `serve.mjs` passes `/api/landscape/*` on to `https://bitcoinlandscape.com`, the
+app's default on a local run; `?explorer=http://127.0.0.1:12989` selects the native explorer:
 `GET http://127.0.0.1:12989/api/landscape/cell?block=B&col=C&row=R` (L0 column and
 graph row) returns the same JSON fields as `/api/pixel` for heights
 `[C*64, min(C*64+63, numBlocks-1)]` (scan stops at B) and the satoshi range of row R,
@@ -467,19 +476,23 @@ Render modules use `three/webgpu` + `three/tsl` (import map in index.html):
 ```js
 const caps = await probeCapabilities({ forceWebGL });   // before the view: lets the store cap presets
 const view = await createLandscapeView({ canvas, settings, manifest, rows, blocktimes,
-  forceWebGL, labelsElement, overlayElement });
+  forceWebGL, labelsElement, overlayElement, onDeviceLost });  // onDeviceLost(info): GPU device or WebGL context lost
 view.backend            // 'webgpu' | 'webgl2'
 view.capabilities       // {compute, timestamp, maxTileBudget, limits}
 view.renderer; view.scene; view.camera   // PerspectiveCamera owned here, moved by ui controls
 view.setBlock(block)    // exact block of the delivered state (uniforms: now plane, heat decay, edge glow)
 view.applyFrame(frame)  // forwards worker frames to the terrain atlas
 view.update(dt)         // per frame before render; returns {desiredTiles: number[] | null}
-view.render()           // full pipeline
+view.render(active)     // full pipeline, skipped when nothing on screen can have changed and active is false
+                        // (render/idle.js: 30 frames after a change, then one a second); dev pages leave active true
+view.invalidate()       // the next render() draws (frame grabs read the canvas in the frame that drew it)
+view.holdScaling(ms)    // automatic scaling ignores frames for ms
 view.resize()
 view.pick(clientX, clientY) // {x, y, z, level, col, row, l0Col, l0Row, value, colorValue, heat} | null
 view.heightAt(x, z)
 view.focusDistance()    // terrain distance at screen centre (DOF autofocus, flight)
-view.stats              // {fps, cpuMs, gpuMs, gpuPasses, triangles, instances, tiles, resident, scale, width, height}
+view.stats              // {fps, cpuMs, gpuMs, gpuPasses, triangles, instances, tiles, resident, scale, width, height,
+                        //  drawn (frames drawn), idle (the last frame was skipped)}
 view.setAnimationLoop(fn) // optional; a plain rAF loop in main.js also works (three's loop starts at init)
 view.dispose()
 ```
@@ -487,12 +500,23 @@ view.dispose()
 `render/terrain/index.js` (render_terrain) exports `createTerrain({ renderer, scene,
 camera, settings, manifest, rows, blocktimes, capabilities, labelsElement })` returning
 `{ object3d, applyFrame, setBlock, update(camera, viewportHeightPx) → desiredTiles|null,
-pick(ray) → hit|null, heightAt(x,z), focusDistance(camera), stats, dispose }`.
+pick(ray) → hit|null, heightAt(x,z), focusDistance(camera), drawSignature() → string, stats, dispose }`.
+The view passes the rendered height as viewportHeightPx (drawing buffer, at most CSS height × device pixel
+ratio), so every terrain pixel threshold counts rendered pixels. drawSignature changes with whatever the
+terrain draws besides the camera and the settings (tile data, residency and layout, pending uploads, block,
+column rebuilds and counts, owner colours); the view's idle drawing compares it.
 Terrain owns: GPU tile atlas (storage buffer on WebGPU, texture on WebGL2), page table,
 LOD selection (always drawing the deepest fully resident level so there are no holes or
 overlaps; L6 is always resident), heightfield mesh with skirts, stepped cells (everywhere, or
-on the whale rows only, at least 1.5 px wide far away: `geo.steppedWhales`),
-smoothing, subdivision, instanced columns, palette LUTs and colour transfer, heat
+on the whale rows only, at least 1.5 px wide far away: `geo.steppedWhales`; their stepped mesh casts no
+shadows: with `geo.whaleShadows` a smooth copy of its patches on layer `SHADOW_LAYER` (render/env.js), which only the
+sun's and the volume's shadow cameras draw, casts the whale rows' shadows),
+smoothing, subdivision, instanced columns (near cylinders, far prisms or `geo.farColumns`, and beyond them
+camera-facing cards on resident L0 tiles out to `geo.cardPixels`, measured from a point ahead of the eye on its line of
+sight when the ground looked at nears their edge (`gazeSlide` in `lod.js`, capped where the L0 tiles end; `stats.cardAhead`) (they cast no shadows: the heightfield patches hidden under them are drawn smooth on `SHADOW_LAYER` and cast
+instead, and the heightfield's `maskShadowNode` hides only under the column disc, `columnInner`), with the heightfield hidden under all
+three; the compute pass lists only cells inside the view's side planes or, for shadow-casting levels, whose column swept
+away from the sun reaches them), palette LUTs and colour transfer, heat
 emissive and flash sprites, creation-edge glow, now plane, grid, axis labels
 (HTML positioned by projection into `labelsElement`), CPU tile copies for picking.
 Terrain materials are NodeMaterials (`MeshStandardNodeMaterial`) so lights, shadows
@@ -542,8 +566,8 @@ DataArrayTexture of the same bytes on WebGL2) and frees it when the layer turns 
 rebuild the materials. Cells of the heightfield (the exact cell when stepped, the nearest cell when
 smooth) and far columns that hold a lit entity's output take its colour with
 an emissive lift (`OWNER_LIFT` 0.6); near columns colour exactly their top `owned` layers and,
-when one output is owned, the cap. Everything else multiplies its colour, edge glow and rim by
-`owners.dim`^2.2, a linear-light factor, so the slider reads as displayed brightness. Columns stand only where the height value is above 0, so where they are drawn the heightfield also stays over a cell with colour but no height (`x` ≤ 0 < `w`, read from the containing cell even when smooth), which only the flattened view (§5.1) produces. The grid is unchanged and the worker limits heat (spend flashes) to the lit owners (§5.1), whose fewer flashes are stronger: their heat glows `OWNER_HEAT` (3) times as bright without the creation-edge dimming, and their flash sprites are `OWNER_FLASH_SIZE` (2.5) times as large, live twice `FLASH_LIFE_MS` and keep full brightness near the creation edge; with the layer off the materials are
+when one output is owned, the cap. While the layer is on, a column's own glow (emissive strength and the lift) fades to `OWNER_FOOT` (0.15) at its foot and to `OWNER_EDGE` (0.2) at the two edges of its side seen from the camera, the cap keeping the full glow, so a crowd of lit columns reads as columns instead of one flat area (`ownerShade`). A lit cell of the heightfield fades the same way: by its height over the top of its slope (the tallest of the four cells round a smooth fragment, the cell itself when stepped) and, the steeper the surface, toward the edges of the slope seen from the camera. On the heightfield a lit cell is at least `OWNER_MIN_PX` (4) px wide on screen: a fragment within reach of a lit neighbour, (4 px / cell px − 1) / 2 cells and at most one cell, takes its colour, and on a smooth surface the reach is at least half a cell, the whole slope of the lit cell. The smooth fragment reads its four cells without a `select` around them: the column mask is built first, and a value first computed inside one branch of a select is 0 on the other branch for the rest of the shader, which left half of every cell with the colour, heat and owner of its tile’s first column (the `owners-cells` check). Sparse (`owners.flat` or `owners.only` with the layer on, uniform `ownersFlat`): only the lit owners have height, so the column disc reaches wherever level 0 is drawn (cells `threshold` × 0.064 / the level-1 cell wide, about 1 px) instead of `geo.columnPixels`, still within the instance budget; a column is at least `OWNER_MIN_PX` wide on screen, up to `OWNER_MAX_CELLS` (4) cells; patches inside the disc are drawn (the flat rest is that surface), a vertex of a cell that stands as a column is at height 0, so no ramp climbs to it, and no lit ground is drawn round it; `heightAt` and `pick` follow the widened columns (`sparseColumnAt`). Everything else multiplies its colour, edge glow and rim by
+`owners.dim`^2.2, a linear-light factor, so the slider reads as displayed brightness. Columns stand only where the height value is above 0, so where they are drawn the heightfield also stays over a cell with colour but no height (`x` ≤ 0 < `w`, read from the containing cell even when smooth), which only the flattened view (§5.1) produces. The same factor scales those surfaces' specular reflection (and the floor's), which does not depend on their colour, so at 0 they are black instead of keeping a sun-coloured sheen. Grid lines dim by the same factor where they cross a raised cell that no shown entity holds (surface above the ground, fading in over 0.02 world units), so they do not trace the tips of the dimmed cells; on the ground, on flattened cells and on lit cells they are unchanged. The worker limits heat (spend flashes) to the lit owners (§5.1), whose fewer flashes are stronger: their heat glows `OWNER_HEAT` (3) times as bright without the creation-edge dimming, and their flash sprites are `OWNER_FLASH_SIZE` (2.5) times as large, live twice `FLASH_LIFE_MS` and keep full brightness near the creation edge; with the layer off the materials are
 the same as before.
 
 
@@ -644,10 +668,10 @@ ui_settings with the consumers):
   linear), `amp.exponent`, `amp.exposure`, `amp.reference`, `amp.exaggeration`,
   `amp.floor`, `amp.whale`, `amp.heatHalfLife` (blocks), `amp.heatFloor`, `amp.heatReference` (BTC), `amp.heatEdge`, `amp.heatEdgeBlocks`, `amp.flashSize`,
   `amp.flashThreshold` (BTC), `amp.edgeGlow`, `amp.edgeBlocks`, `amp.nowPlane`.
-- Geometry: `geo.smoothing` (none, bilinear, bicubic), `geo.stepped`, `geo.steppedWhales`,
+- Geometry: `geo.smoothing` (none, bilinear, bicubic), `geo.stepped`, `geo.steppedWhales`, `geo.whaleShadows`,
   `geo.subdivision` (1, 2, 4), `geo.columns`, `geo.columnShape` (cylinder, oval, box),
   `geo.cylinderSides` (6–32),
-  `geo.columnRadius` (L0 cells), `geo.columnPixels` (px),
+  `geo.columnRadius` (L0 cells), `geo.columnPixels` (px), `geo.cardPixels` (px, 0 = off),
   `geo.instanceBudget` (≤ 8,000,000), `geo.columnGap`, `geo.columnWidth` (1–4×), `geo.farColumns` (prism, card, flat,
   cross), `geo.farShadows`, `geo.lodBias`,
   `geo.pixelsPerCell`, `geo.tileBudget` (32–400), `geo.uniform`, `geo.uniformLevel` (0–4), `geo.skirts`,
@@ -674,10 +698,13 @@ ui_settings with the consumers):
   `display.scaleMin`, `display.scaleMax`, `display.aa` (none, fxaa, smaa, traa),
   `display.ssaa` (1, 2, 4), `display.overlay`, `display.labels`, `display.grid`,
   `display.legend`, `display.minimap`, `display.hud`.
-- Owners: `owners.dim` (0–1, default 0.2), the brightness of everything no lit owner holds
+- Owners: `owners.dim` (0.1–1, default 0.2; darker, the rest is black shapes that only hide lit outputs), the brightness of everything no lit owner holds
   while the owner layer is on, `owners.only` (bool, default off), the owner-only view that
-  hides everything else, and `owners.flat` (bool, default off), which lays everything else flat in
+  hides everything else, and `owners.flat` (bool, default on), which lays everything else flat in
   its own colours (§4 owner files, §5 owners).
+- Transactions: `tx.trail` (0–100,000, default 5,000), how many earlier transactions stay drawn as
+  a dim trail while hopping or following a coin, `tx.dust` (0–100,000,000 sat, default 1,000; coins of at most that get no ribbon), `tx.ribbons` (2–20,000, default 1,000), the
+  most ribbons a side an open transaction draws, and `tx.shape` (`auto`, `arch` or `hop`, default `auto`): the arch, or the hop where most of a transaction’s value stays within 1 world unit (the hub), with an arc for every coin elsewhere, which `auto` draws when more than half its BTC, spent and made, lies there on both sides (`ui/tx.js`, `ui/tx-layout.js` `HOP_MAX`).
 
 Look intent: **Landscape** is the schema defaults. **BitcoinTimelapse.com** (named Film until
 October 2026) reproduces the film's colours
@@ -706,6 +733,9 @@ default since 2026-10-09) it measures about 35–40 fps in close and middle view
 budgets, subdivision 2). Cylinder detail falls toward Performance: Column detail 4 px on
 High and above, 6 px on Balanced, 12 px with 8 sides and at most 250,000 stacks on
 Performance; BitcoinTimelapse.com draws stepped cells without cylinders.
+Balanced and Performance keep the whale rows out of the shadow maps
+(`geo.whaleShadows` off; on, a smooth copy casts them at a quarter of the stepped mesh's triangles), and Performance keeps
+64 resident tiles (96 until November 2026; settings saved before revision 2 move with it).
 
 Consumers: worker ← `amp.measure`, `color.measure`, `amp.heatHalfLife`,
 `geo.tileBudget` (via the client in main.js); terrain ← color.* transfer/palette/heat,
@@ -719,11 +749,12 @@ overlay; ui_shell ← camera.*, `display.legend/minimap/hud`.
 `index.html` provides the import map, `<canvas id="view">`, and containers
 `#labels`, `#overlay`, `#hud`, `#timeline`, `#panel`, `#minimap`, `#inspector`, `#hover`,
 `#legend`, `#toast`, `#share` (the share dialog), and for plane mode `#plane-nose`, `#planehud`, `#funpops`, `#planekeys`,
-`#fun` (the Fun menu) and `#funcard` (the Stack sats end card). `main.js` creates the settings store, replay client and view,
+`#fun` (the Fly menu) and `#funcard` (the Stack sats end card). `main.js` creates the settings store, replay client and view,
 wires frames → view, settings → consumers, and runs the rAF loop:
 follow tip → controls → playback → `view.update` → (`replay.setTiles` when desired tiles change) →
 `view.render`. `?webgl=1` forces WebGL2. URL hash keeps
 `b` (block), `cam`, `mode`, `follow=1` (Follow tip on), `cell=col,row` (one exact L0 cell),
+`tx=<txid>` (a transaction drawn, ui/tx.js; such links open paused),
 `play=1` (explicit autoplay for a location link), `look` and the view's settings overrides
 (`store.viewURL()`). Quality belongs to the device: the hash and shared links never name it or
 the settings a quality tier sets (plus auto scaling), and `store.fromURL(hash, {view: true})`
@@ -731,6 +762,14 @@ leaves a quality or device setting named by an older link to the device. A first
 at the adaptive quality even when it arrives through a link.
 Without `b`, the app opens at the latest snapshot at least 1,008 blocks (about a week)
 before the tip, so Play has blocks to play (`defaultStartBlock` in `ui/playback.js`).
+
+Timeline (`ui/timeline.js`, `#timeline`, 76 px): two rows. The scrubber with the halving marks
+spans the whole width; under it the transport, the speed menu, the block and UTC date field and
+Follow sit at the left, and Places, Owners, Fly and Share (icon and label) and Sound, Settings
+and Help (icons) at the right. Sound shows a crossed speaker while off. Below 1,140 px the field
+drops the date (the HUD keeps it), below 981 px the 1,008-block steps go, and below 940 px the
+buttons show icons only. Phones show icons only: in portrait (100 px) Follow and Share sit at the
+scrubber's tip end and the other buttons below it; in landscape (56 px) everything is one row.
 
 Cell inspector: one exact L0 cell is the primary scope, with selected-block count and
 satoshi value, a secondary BTC conversion, and a compact verification badge only when
@@ -761,10 +800,10 @@ use the same restoration path; opening/closing the inspector updates the cell in
 Navigation: map mode (left-drag pans keeping the grabbed point under the cursor;
 right-drag or Shift-drag orbits the point under the cursor; wheel/pinch zooms toward the
 cursor; double-click flies there; arrows pan, Q/E rotate, PageUp/PageDown tilt), flight
-mode (F or the timeline's Fly button, `aria-pressed` while on; pointer lock, mouse look, WASD,
+mode (F or Camera in the timeline's Fly menu; pointer lock, mouse look, WASD,
 E/Q up/down, Shift 4×, wheel sets speed, speed scales with height above terrain; collision
-keeps the camera above the surface) and plane mode (T or the timeline's Fun menu; neither the
-Fly nor the Fun button on touch-only devices). Plane mode flies one of three crafts, the plane,
+keeps the camera above the surface) and plane mode (T or the Fly menu; no Fly button on
+touch-only devices). Plane mode flies one of three crafts, the plane,
 the bird or the jet (`CRAFTS` in `ui/plane.js`; models in `render/plane-model.js`), all with
 the same flight model and their own numbers (table below). The plane banks to
 turn: sideways stick rolls the plane (80°/s, bank up to 75°) and the bank turns it, at
@@ -806,11 +845,12 @@ move, cell change or mode change shows it again, and nothing is saved. Picking r
 once a frame on pointer moves and every 100 ms for a still pointer, so camera moves and playback
 keep it current.
 
-Fun (`ui/fun-menu.js`, timeline button `data-act="fun"`, `aria-haspopup`; it lands first in
-plane mode, as G/P/H do): a popover with a Craft column (Plane "Steady; banks to turn", Bird
+Fly menu (`ui/fun-menu.js`, timeline button `data-act="fly"`, `aria-haspopup`, `aria-pressed`
+while the camera or a craft flies; a click then lands instead of opening the menu): a popover
+with a Craft column (Plane "Steady; banks to turn", Bird
 "Slow and nimble; flaps and hugs the ground", Jet "Fast and wide; afterburner"; `aria-pressed`,
-choosing keeps the menu open) and a Play column (Free flight, Stack sats with the craft's best
-stack). Play closes the menu and takes off inside the click. C cycles plane → bird → jet (in
+choosing keeps the menu open) and a Fly column (Free flight, Stack sats with the craft's best
+stack, Camera for flight mode). Each closes the menu and takes off inside the click. C cycles plane → bird → jet (in
 flight at the same pose, heading and throttle fraction, speed, bank and pitch clamped into the
 new craft's limits; refused during a run); the choice and the best runs are kept in
 localStorage `utxo-landscape-fun` (`ui/fun-store.js`, invalid data falls back to the
@@ -835,7 +875,7 @@ turbulence (0.71 and 1.93 Hz) on both, a faint two-tone whine (1,500–2,800 Hz 
 full throttle with boost.
 
 Stack sats (`ui/stack-sats.js`, pure; coins drawn by `render/coins.js`): Enter in plane mode,
-gamepad X or the Fun menu starts (or restarts) a 60 s run in the current craft; it steps once
+gamepad X or the Fly menu starts (or restarts) a 60 s run in the current craft; it steps once
 the takeoff ends; randomness comes from a generator seeded per run. Trails: a chain of 10
 coins ahead along the heading, 0.45 s of flight apart (0.7–6 units), the first 1.5 s of flight
 ahead (1.5–40 units) and up to 25° off the heading; each coin's turn changes by up to 3°
@@ -856,8 +896,8 @@ discs r 0.22, 0.05 thick, no shadow, Bitcoin orange with a ₿ face, spinning
 `#planehud` line starts with "Stack sats · m:ss · stack · n coins" and each coin pops "+amount"
 under it for 0.8 s. At 60 s the best for that craft is updated and `#funcard` shows the stack,
 the coins, "New best with the <craft>" or the best, and Again (Enter) / Land (Esc); it releases
-pointer lock without landing (`controls.releaseLock()`) and the craft flies on. Landing, Fly
-or Fun abandons a run without a score.
+pointer lock without landing (`controls.releaseLock()`) and the craft flies on. Landing or the
+Fly button abandons a run without a score.
 
 Follow tip (N or the timeline's Follow button, `aria-pressed`; also on touch devices,
 `ui/follow.js`): turning it on leaves the camera where it is. Every replay frame that changes
@@ -872,7 +912,7 @@ keeps the tip's speed and direction, glides to the new tip after a seek, and its
 equals the tip's. Map and flight mode follow; plane mode holds (re-anchors on every frame and replay
 frame), so landing never jumps.
 
-Sound (`ui/sound.js`; M or the timeline's Sound button between Fun and Places, `aria-pressed`
+Sound (`ui/sound.js`; M or the timeline's Sound button after Share, `aria-pressed`
 while on, also on touch devices): one switch for every sound, off by default and remembered in
 localStorage (`utxo-landscape-sound` = `on` | `off`; without it, the old plane switch
 `utxo-landscape-plane-sound` = `on` counts as on). Turning it on creates the one shared
@@ -918,19 +958,24 @@ raised to 1.5 times or the pause plus 50 ms, at most 0.4 s, then eases back towa
 to win it back, and one more than 10 ms beyond is tightened by up to a tenth. It runs at most
 0.2 s beyond the lead, so frames that arrive in a clump are spread out. Two 300 Hz high-passes, a
 peak limiter (−6 dB, 20:1) and a 1.1 master gain follow.
-Owners (`ui/owners-menu.js`, `#owners`; O or the timeline's Owners button between Places and Settings, shown
+Owners (`ui/owners-menu.js`, `#owners`; O or the timeline's Owners button between Places and Fly, shown
 once `/owners/index.json` names owner data): a checkbox per owner with its colour and the outputs and BTC
 it holds at the block (`meta.owners`). Owners holding under 1% of all the outputs in the owner data
 (owners.json `entities[].records`) share one row, Other exchanges, when at least two do (`ownerGroup`):
 it lights them together in one grey (`#B7B7B7`, `slots` in §5.1), its total is theirs, and the sources
 name them in one line. Then the Hide the rest checkbox (`owners.only`), the Flatten the rest checkbox
 (`owners.flat`, off while the rest is hidden), the Dim the rest slider (`owners.dim`, off while the
-rest is hidden), and where the addresses
+rest is hidden), the Column width slider (`geo.columnWidth`, 1–4× in steps of 0.25), and where the addresses
 come from (owners.json evidence: the owner's own published lists and their months, addresses
 attributed by others and their sources, and addresses inferred from its transactions, `onchain_*` types). The legend gains an Owners row (Other exchanges once; the rest hidden, or flat or dimmed at the Dim value), the
 hover card and the inspector a line per lit owner (`cell().owners`, a group member under its own name
 in the group's grey), and the hash `own=id[,id]` (lit owners, the group as `other-exchanges`, which
 like any member's id lights the whole group; also in shared links and exported views).
+Type data (`/types/index.json`, docs/landscape-types.md) is a second dataset in the owner format (§4):
+coinjoin coins by protocol, as new entrants, mixed and change. It adds a Types section under the owners, a checkbox per type and one
+line saying where the transaction list comes from (owners.json `source.method`), without an Other
+row. One dataset is lit at a time: lighting an entity of the other one replaces what is lit, the
+first known id of `own=` picks the dataset, and the legend row is then named Types.
 Keys everywhere (ignored while typing in inputs): Space play/pause, `[`/`]` ±1 block,
 Shift+`[`/`]` ±1,008, N Follow tip, M sound, I inspect at cursor (crosshair in flight, nose circle in plane mode), C next craft,
 Enter Stack sats (plane mode), Esc exits flight or plane mode/closes the drawer or a menu. Places (`ui/places.js`):
@@ -990,9 +1035,9 @@ A static browser app in `landscape/web/` renders the UTXO set as a 3D landscape:
 - Grid: finest level L0 = 64 creation blocks × 1 amount row (15,107 × 2,072); seven levels, each doubling block width with rows per cell `min(2^level, 16)`; tiles 256×256 cells plus a one-cell border. Cell state is four exact integers: `countSmall`, `countLarge`, `satsSmall`, `satsLarge` (boundary 5 BTC). Weighted density = `countSmall + satsLarge/5e8`; count = both counts; value = sats/1e8.
 - New C++ task `landscape_build` (reads sources read-only, writes only to a new empty `/Volumes/4T Data/buv_render/landscape_966827/`): splits the change log into `chunks/NNNNN.bin` (raw BLK2 records, ≤4 MiB, block-aligned) with `chunks.json` (first block, offset, sha256); replays from genesis and writes a snapshot every 16 MiB of change data plus genesis and tip (`snapshots/NNNNNN.bin`, format `BUVLSN1`: header with block, dims, totals, SHA-256; per-level/per-tile directory of offset+length; varint-packed occupied cells); writes `blocktimes.bin` from BUVHIST1 through its header offsets and `manifest.json` (source identity, schedule, numBlocks, tip date). Estimate about 1,100 snapshots, 40 GB, 15–20 minutes; measured values replace these in the manifest and docs.
 - New C++ task `landscape_verify`: every snapshot equals a fresh replay; 20 random backward replays equal the snapshot below; history-index pass reproduces every L0 cell at blocks 210,000, 630,000 and the tip; weighted density at 965,399 matches the renderer checkpoint within 1e-6 per cell; unit case `landscape_state` covers apply/undo round trip, same-block create+spend, zero amounts skipped, exact 5 BTC boundary, level sums, tile borders, snapshot round trip, row mapping at boundary amounts.
-- Worker `landscape/web/replay.worker.js` (plain JS, no WASM in v1): decodes BLK2 (LEB128, zigzag), applies changes to all loaded levels; backward steps negate a block. Satoshi sums stay exact in doubles (< 2^53). Only tiles the viewer has requested are allocated (sparse), with a 512 MB LRU of chunk bytes. Measured in Node on this Mac: 293–378 blocks/s apply in the busiest eras, about 5,400 in 2012, 33–37M changes/s decode, exact return to zero after forward+backward.
+- Worker `landscape/web/replay.worker.js` (plain JS, no WASM in v1): decodes BLK2 (LEB128, zigzag), applies changes to all loaded levels; backward steps negate a block. Satoshi sums stay exact in doubles (< 2^53). A block's changes arrive sorted by amount, so those that follow one another in the same cell (same row, column and weight class) are applied as one summed update, which is exact for the same reason and about halves the cell updates of a block; each spend still adds its own heat. Only tiles the viewer has requested are allocated (sparse), with a 512 MB LRU of chunk bytes. Measured in Node on this Mac: 293–378 blocks/s apply in the busiest eras, about 5,400 in 2012, 33–37M changes/s decode, exact return to zero after forward+backward.
 - Seek: pick the cheapest of current state, nearest snapshot at or below the target, or the one above with backward replay; range-request only the loaded tiles' directory entries; load L4–L6 first so an exact coarse view appears immediately, then stream finer tiles; replay the gap. A tile that becomes visible mid-playback initialises from the nearest snapshot plus cached chunks. Latest seek wins.
-- Even pace at exact speeds: the replay client can hold the worker's frames (`showThrough(block)` delivers them in order up to a block; `client.block` is the block on screen, `client.workerBlock` the worker's). At 0.5× to 20× playback asks the worker for 0.1 s of blocks beyond the playhead and shows each block when the playhead reaches it, so a worker answer that misses a frame, or a short pause, does not stop the count; the playhead never passes the worker, so a longer pause holds it instead of making it jump. Paused, stepping, seeking, scrubbing and Max show frames as they come; pausing shows the blocks already done (at most 0.1 s of play).
+- Even pace at exact speeds: the replay client can hold the worker's frames (`showThrough(block)` delivers them in order up to a block; `client.block` is the block on screen, `client.workerBlock` the worker's). At 0.5× to 20× playback asks the worker for 0.1 s of blocks beyond the playhead and shows each block when the playhead reaches it, so a worker answer that misses a frame, or a short pause, does not stop the count; the playhead never passes the worker, so a longer pause holds it instead of making it jump. The worker answers each request with one frame and the client shows a frame whole, so each request asks for at most one display frame of blocks. Paused, stepping, seeking, scrubbing and Max show frames as they come; pausing shows the blocks already done (at most 0.1 s of play).
 - Speeds (a menu in the timeline; keys 0 to 4 keep selecting 0.5×, 1×, 2×, 5× and Max): 0.5× = 30 blocks/s exact; 1× = 60 blocks/s exact; 2× = 120 blocks/s exact; 5× = 300 blocks/s exact; 10× = 600 blocks/s exact; 20× = 1,200 blocks/s exact; the HUD shows the achieved rate when the worker cannot keep up; Max replays with the whole frame budget, paced to the download when that is slower; only scrubbing steps snapshot to snapshot. Frame deltas go to the main thread as transferable buffers: per tile either full 258×258 values (per measure) + heat, or changed-cell lists.
 - Activity heat: during forward playback each spend adds actual BTC moved to its cell's heat; decay half-life in blocks is a setting; seeks and backward steps clear heat.
 - Cell inspection: add `GET /api/landscape/cell?block&col&row` to `src/cpp/app/utxo_explorer.cpp` (heights `col*64 … col*64+63`, satoshi range from `rowSatoshiRange`, same JSON fields as `/api/pixel`, CORS for `127.0.0.1:12990`). Run a second explorer instance from `build_local/buv` on port 12989 with `configs/buv_explorer.json`; the installed copy under `~/.local/share/buv-explorer` is untouched.

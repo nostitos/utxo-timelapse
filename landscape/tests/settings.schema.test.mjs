@@ -18,8 +18,8 @@ const REQUIRED = {
     'autoExposureMin', 'autoExposureMax', 'autoExposureSpeed', 'lut', 'lutIntensity', 'p3'],
   amp: ['measure', 'curve', 'exponent', 'exposure', 'reference', 'exaggeration', 'floor', 'whale',
     'heatHalfLife', 'heatFloor', 'heatReference', 'heatEdge', 'heatEdgeBlocks', 'flashSize', 'flashThreshold', 'edgeGlow', 'edgeBlocks', 'nowPlane'],
-  geo: ['smoothing', 'stepped', 'steppedWhales', 'subdivision', 'columns', 'columnShape', 'cylinderSides',
-    'columnRadius', 'columnPixels', 'instanceBudget', 'columnGap', 'columnWidth', 'farColumns', 'farShadows',
+  geo: ['smoothing', 'stepped', 'steppedWhales', 'whaleShadows', 'subdivision', 'columns', 'columnShape', 'cylinderSides',
+    'columnRadius', 'columnPixels', 'cardPixels', 'instanceBudget', 'columnGap', 'columnWidth', 'farColumns', 'farShadows',
     'lodBias', 'pixelsPerCell', 'tileBudget', 'uniform', 'uniformLevel', 'skirts', 'groundHorizon', 'wireframe'],
   light: ['sunAzimuth', 'sunElevation', 'sunIntensity', 'sunColor', 'skyColor', 'groundColor', 'ambient',
     'emissive', 'albedo', 'rim', 'rimColor', 'roughness', 'metalness', 'shadows', 'cascades', 'shadowMapSize',
@@ -34,6 +34,7 @@ const REQUIRED = {
   display: ['scale', 'autoScale', 'targetFps', 'scaleMin', 'scaleMax', 'aa', 'ssaa', 'overlay', 'labels',
     'grid', 'legend', 'minimap', 'hud'],
   owners: ['dim', 'flat', 'only'],
+  tx: ['dust', 'ribbons', 'shape', 'trail'],
 };
 const REQUIRED_IDS = Object.entries(REQUIRED).flatMap(([group, names]) => names.map((n) => group + '.' + n));
 
@@ -45,7 +46,7 @@ function specRequiredIds() {
   const end = spec.indexOf('Look intent', start);
   assert.ok(start > 0 && end > start, 'SPEC.md section 7 required-id block not found');
   const ids = [];
-  for (const m of spec.slice(start, end).matchAll(/\x60((?:color|amp|geo|light|fx|camera|display|owners)\.[A-Za-z0-9]+)\x60/g)) {
+  for (const m of spec.slice(start, end).matchAll(/\x60((?:color|amp|geo|light|fx|camera|display|owners|tx)\.[A-Za-z0-9]+)\x60/g)) {
     ids.push(m[1]);
   }
   return ids;
@@ -62,7 +63,16 @@ test('schema ids: exactly the SPEC section 7 required ids, unique, grouped by pr
     assert.ok(groupIds.includes(e.group), e.id + ' group');
     assert.equal(SCHEMA_BY_ID.get(e.id), e);
   }
-  assert.equal(SCHEMA.length, 150);
+  assert.equal(SCHEMA.length, 156);
+});
+
+test('quality tiers below High keep the whale rows out of the shadow maps; Performance keeps 64 tiles', () => {
+  assert.equal(SCHEMA_BY_ID.get('geo.whaleShadows').default, true);
+  assert.equal(QUALITY_PRESETS.Balanced['geo.whaleShadows'], false);
+  assert.equal(QUALITY_PRESETS.Performance['geo.whaleShadows'], false);
+  for (const q of ['High', 'Ultra', 'Extreme']) assert.equal(Object.hasOwn(QUALITY_PRESETS[q], 'geo.whaleShadows'), false, q);
+  assert.equal(QUALITY_PRESETS.Performance['geo.tileBudget'], 64);
+  assert.match(QUALITY_INFO.Performance, /64 resident tiles/);
 });
 
 test('schema entries: types, labels, help, flags and ranges are well formed', () => {
@@ -126,7 +136,7 @@ test('schema entries: types, labels, help, flags and ranges are well formed', ()
 test('schema flags: compute-dependent entries need WebGPU; preferences stay out of presets', () => {
   const webgpuIds = SCHEMA.filter((e) => e.webgpu).map((e) => e.id).sort();
   assert.deepEqual(webgpuIds, ['color.autoExposureMax', 'color.autoExposureMin', 'color.autoExposureSpeed',
-    'fx.ssgi', 'fx.ssgiIntensity', 'fx.ssgiSamples', 'geo.columnGap',
+    'fx.ssgi', 'fx.ssgiIntensity', 'fx.ssgiSamples', 'geo.cardPixels', 'geo.columnGap',
     'geo.columnPixels', 'geo.columnRadius', 'geo.columnShape', 'geo.columnWidth', 'geo.columns', 'geo.cylinderSides',
     'geo.farColumns', 'geo.instanceBudget']);
   assert.deepEqual(SCHEMA_BY_ID.get('color.exposureMode').webgpuOptions, ['auto']);
@@ -134,7 +144,7 @@ test('schema flags: compute-dependent entries need WebGPU; preferences stay out 
   assert.deepEqual(preferences, ['camera.collision', 'camera.damping', 'camera.flySpeed', 'camera.fov',
     'camera.invertY', 'camera.sensitivity', 'color.lut', 'display.autoScale', 'display.hud', 'display.labels',
     'display.legend', 'display.minimap', 'display.overlay', 'display.scaleMax', 'display.scaleMin',
-    'display.targetFps', 'geo.wireframe', 'owners.dim', 'owners.flat', 'owners.only']);
+    'display.targetFps', 'geo.wireframe', 'owners.dim', 'owners.flat', 'owners.only', 'tx.dust', 'tx.ribbons', 'tx.shape', 'tx.trail']);
   const notInUrl = SCHEMA.filter((e) => !e.url).map((e) => e.id).sort();
   assert.deepEqual(notInUrl, ['camera.collision', 'camera.damping', 'camera.flySpeed', 'camera.invertY',
     'camera.sensitivity', 'color.lut', 'display.hud', 'display.legend', 'display.minimap', 'display.overlay']);
@@ -302,7 +312,7 @@ test('looks: each one changes the appearance in at least 8 settings and leaves c
     assert.ok(LOOK_INFO[name].length > 40, name + ' description');
   }
   // Quality-only settings belong to the tiers (BitcoinTimelapse.com alone pins its resolution and anti-aliasing).
-  const costIds = ['geo.tileBudget', 'geo.pixelsPerCell', 'geo.columnPixels', 'geo.instanceBudget', 'light.cascades',
+  const costIds = ['geo.tileBudget', 'geo.pixelsPerCell', 'geo.columnPixels', 'geo.cardPixels', 'geo.instanceBudget', 'light.cascades',
     'light.shadowMapSize', 'fx.aoSamples', 'light.volumetricSteps'];
   for (const name of LOOKS) {
     for (const id of costIds) assert.equal(Object.hasOwn(LOOK_PRESETS[name], id), false, name + ' sets ' + id);

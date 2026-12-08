@@ -52,6 +52,9 @@ struct Cfg {
     // blkFile with std::ios::out. A wrong config or a failed checkpoint load
     // used to truncate multi-GB changes.blk1 files on startup.
     bool allowBlkFileTruncate{false};
+    // Last block utxo_to_change processes; 0 (default) means the node's tip. An unattended
+    // update stops a few blocks short of the tip, so a short reorg cannot strand its checkpoint.
+    uint32_t utxoToChangeEndHeight{0};
 
     // X-axis mode: "linear" (original), "epochLog", "normalizedGeometric", or "continuousLog"
     std::string xAxisMode{"linear"};

@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
   resolveEndpoints, resolveDataUrl, ownersUrl, startupMode, chooseStartup, deviceTraits, isLocalHost,
-  ADAPTIVE_DISPLAY, LOW_END_NOTICE, LOCAL_EXPLORER,
+  ADAPTIVE_DISPLAY, LOW_END_NOTICE, isLowEnd,
 } from '../web/ui/online.js';
 import { SCHEMA, PRESETS } from '../web/settings.schema.js';
 import { createSettingsStore } from '../web/settings.js';
@@ -13,13 +13,16 @@ import { RELEASE } from '../../cloudflare/utxo-landscape-worker/src/release.js';
 
 const q = (s = '') => new URLSearchParams(s);
 
-test('local hosts keep the native explorer for the cell API and the 2D link', () => {
+test('local hosts ask their own server for the cell API, or a native explorer named by ?explorer', () => {
   for (const h of ['localhost', '127.0.0.1', '[::1]']) assert.equal(isLocalHost(h), true, h);
   assert.equal(isLocalHost('3d.bitcointimelapse.com'), false);
   const e = resolveEndpoints({ hostname: '127.0.0.1', origin: 'http://127.0.0.1:12990', query: q() });
   assert.equal(e.local, true);
-  assert.equal(e.apiBase, LOCAL_EXPLORER);
-  assert.equal(e.link2d(314000, 3000, 1525), 'http://127.0.0.1:12989/?block=314000&x=3000&y=1525');
+  assert.equal(e.apiBase, 'http://127.0.0.1:12990');
+  assert.equal(e.link2d(314000, 3000, 1525), 'https://bitcointimelapse.com/explorer?block=314000&x=3000&y=1525');
+  const n = resolveEndpoints({ hostname: '127.0.0.1', origin: 'http://127.0.0.1:12990', query: q('explorer=http://127.0.0.1:12989') });
+  assert.equal(n.apiBase, 'http://127.0.0.1:12989');
+  assert.equal(n.link2d(314000, 3000, 1525), 'http://127.0.0.1:12989/?block=314000&x=3000&y=1525');
 });
 
 test('online, the site answers the cell API and the 2D link opens the public explorer', () => {
@@ -76,6 +79,10 @@ test('owner data URL: /owners/index.json names it; anything else hides the Owner
   ];
   for (const [i, fetchImpl] of answers.entries()) assert.equal(await ownersUrl(href, fetchImpl), null, 'answer ' + i);
   assert.equal(await ownersUrl(undefined, index), null, 'no page URL (outside a browser)');
+  // Type data is named the same way under /types/, and an owners URL is not a types URL.
+  const types = async (url) => ({ ok: true, json: async () => ({ url: (url.endsWith('/types/index.json') ? '/types/' : '/owners/') + 'o974310-20261102/' }) });
+  assert.equal(await ownersUrl(href, types, '/types/'), 'https://bitcoinlandscape.com/types/o974310-20261102/');
+  assert.equal(await ownersUrl(href, index, '/types/'), null);
 });
 
 test('startup: adaptive first visits online, High locally and for returning visitors', () => {
@@ -88,21 +95,35 @@ test('startup: adaptive first visits online, High locally and for returning visi
   const desktop = chooseStartup({ mode: 'adaptive', firstVisit: true, backend: 'webgpu', coarseOnly: false, deviceMemory: 8 });
   assert.deepEqual(desktop, { preset: 'Balanced', settings: { ...ADAPTIVE_DISPLAY }, notice: null });
   assert.equal(chooseStartup({ mode: 'adaptive', firstVisit: true, backend: 'webgpu', deviceMemory: NaN }).preset, 'Balanced');
-  for (const low of [{ backend: 'webgl2' }, { backend: 'none' }, { backend: 'webgpu', coarseOnly: true }, { backend: 'webgpu', deviceMemory: 4 }]) {
+  for (const low of [{ backend: 'webgl2' }, { backend: 'none' }, { backend: 'webgpu', coarseOnly: true }, { backend: 'webgpu', deviceMemory: 4 },
+    { backend: 'webgpu', fallback: true }]) {
     const s = chooseStartup({ mode: 'adaptive', firstVisit: true, ...low });
     assert.equal(s.preset, 'Performance', JSON.stringify(low));
     assert.equal(s.notice, LOW_END_NOTICE);
     assert.equal(s.settings['display.autoScale'], true);
+    assert.equal(isLowEnd(low), true, JSON.stringify(low));
   }
+  assert.equal(isLowEnd({ backend: 'webgpu', deviceMemory: 8 }), false);
+});
+
+test('startup: touch-only screens above 2x render at most about 2 device pixels per CSS pixel', () => {
+  const phone = (dpr) => chooseStartup({ mode: 'adaptive', firstVisit: true, backend: 'webgpu', coarseOnly: true, dpr }).settings['display.scaleMax'];
+  assert.equal(phone(3), 0.65);
+  assert.equal(phone(2.625), 0.75);
+  assert.equal(phone(4), 0.5);
+  assert.equal(phone(2), ADAPTIVE_DISPLAY['display.scaleMax']);
+  const laptop = chooseStartup({ mode: 'adaptive', firstVisit: true, backend: 'webgpu', coarseOnly: false, dpr: 3 });
+  assert.equal(laptop.settings['display.scaleMax'], ADAPTIVE_DISPLAY['display.scaleMax'], 'a mouse and a 3x screen keep the full resolution');
 });
 
 test('device traits: touch-only means a coarse pointer without hover', () => {
-  const win = (matches, deviceMemory) => ({ matchMedia: (m) => ({ matches: !!matches[m] }), navigator: { deviceMemory } });
-  assert.deepEqual(deviceTraits(win({ '(pointer: coarse)': true }, 2)), { coarseOnly: true, deviceMemory: 2 });
+  const win = (matches, deviceMemory, devicePixelRatio) => ({ matchMedia: (m) => ({ matches: !!matches[m] }), navigator: { deviceMemory }, devicePixelRatio });
+  assert.deepEqual(deviceTraits(win({ '(pointer: coarse)': true }, 2, 3)), { coarseOnly: true, deviceMemory: 2, dpr: 3 });
   assert.equal(deviceTraits(win({ '(pointer: coarse)': true, '(hover: hover)': true }, 8)).coarseOnly, false);
   const t = deviceTraits({ navigator: {} });
   assert.equal(t.coarseOnly, false);
   assert.ok(Number.isNaN(t.deviceMemory));
+  assert.equal(t.dpr, 1);
 });
 
 test('the adaptive start keeps the preset clean and survives a save/load round trip', () => {

@@ -5,17 +5,19 @@
 //   follow tip -> controls -> playback -> view.update -> replay.setTiles (when desired tiles change) -> view.render
 // ?webgl=1 forces WebGL2, ?data=URL picks the dataset (default: the current dataset named by
 // /dataset/index.json online, /dataset/ locally), ?explorer=URL the cell API (default: the
-// native explorer on 127.0.0.1:12989 locally, this site online), ?explorer2d=URL the 2D link,
+// page's own server), ?explorer2d=URL the 2D link,
 // ?startup=adaptive|high the first-visit quality (ui/online.js). The URL hash keeps b, cam,
 // mode, follow and the settings preset and overrides.
 
-import { createPlayback, defaultStartBlock, speedById, SPEED_KEYS, STEP_LARGE } from './ui/playback.js';
+import { createPlayback, defaultStartBlock } from './ui/playback.js';
 import { createTipFollow } from './ui/follow.js';
 import { decodeHash, encodeHash, ownerIds } from './ui/hash.js';
 import { createShare } from './ui/share.js';
 import { buildShareUrl } from './ui/share-link.js';
 import { resolvePlace } from './ui/places.js';
-import { createControls, isTypingTarget } from './ui/controls.js';
+import { createControls } from './ui/controls.js';
+import { handleKey } from './ui/keys.js';
+import { startFrameLoop } from './ui/frame-loop.js';
 import { createPlaneHud } from './ui/plane-hud.js';
 import { createPlaneSound } from './ui/plane-sound.js';
 import { createSound } from './ui/sound.js';
@@ -34,11 +36,13 @@ import { createLegend } from './ui/legend.js';
 import { createMinimap } from './ui/minimap.js';
 import { createInspector } from './ui/inspector.js';
 import { createHover } from './ui/hover.js';
+import { createTxView } from './ui/tx.js';
+import { createTxRibbons } from './render/tx-ribbons.js';
 import { createHelp } from './ui/help.js';
 import { createToast } from './ui/toast.js';
 import { createLoading } from './ui/loading.js';
 import { fmtInt, fmtAmount, escapeHtml, isoUtc } from './ui/format.js';
-import { resolveEndpoints, resolveDataUrl, startupMode, chooseStartup, deviceTraits, ownersUrl } from './ui/online.js';
+import { resolveEndpoints, resolveDataUrl, startupMode, chooseStartup, deviceTraits, isLowEnd, ownersUrl } from './ui/online.js';
 import { checkOwnerManifest } from './replay/owners.js';
 import { gridFromManifest, columnBlocks, worldX, worldZ } from './data/grid.js';
 import { FILM_AXIS, rowAmountRange } from './data/axis.js';
@@ -100,10 +104,10 @@ export async function startApp(deps = null, { query = new URLSearchParams(locati
       console.warn('settings: stored values ignored', err);
     }
     const initial = decodeHash(location.hash);
-    const startup = chooseStartup({
-      mode: startupMode({ query, local: endpoints.local }), firstVisit: !stored,
-      backend: forceWebGL ? 'webgl2' : caps.backend || (caps.webgpu ? 'webgpu' : 'webgl2'), ...deviceTraits(),
-    });
+    const device = {
+      backend: forceWebGL ? 'webgl2' : caps.backend || (caps.webgpu ? 'webgpu' : 'webgl2'), fallback: !!caps.fallback, ...deviceTraits(),
+    };
+    const startup = chooseStartup({ mode: startupMode({ query, local: endpoints.local }), firstVisit: !stored, ...device });
     if (startup) {
       store.applyPreset(startup.preset);
       store.setMany(startup.settings);
@@ -120,7 +124,9 @@ export async function startApp(deps = null, { query = new URLSearchParams(locati
     stage = 'data';
     loading.set('Opening the dataset');
     dataUrl = await resolveDataUrl({ query, href: location.href });
-    const replay = await deps.createReplayClient({ dataUrl, maxResidentTiles: store.get('geo.tileBudget'), chunkCacheMB: 512 });
+    // A low-end device keeps fewer downloaded change chunks: playback then refetches more when it
+    // rewinds, but the worker stays well inside a phone's memory.
+    const replay = await deps.createReplayClient({ dataUrl, maxResidentTiles: store.get('geo.tileBudget'), chunkCacheMB: isLowEnd(device) ? 128 : 512 });
     const manifest = replay.manifest;
     const grid = gridFromManifest(manifest);
     const tip = manifest.tip;
@@ -138,9 +144,14 @@ export async function startApp(deps = null, { query = new URLSearchParams(locati
     stage = 'renderer';
     loading.set('Starting the renderer');
     const canvas = $('view');
+    let deviceLost = false;
     const view = await deps.createLandscapeView({
       canvas, settings: store, manifest, rows: replay.rows, blocktimes: replay.blocktimes,
       forceWebGL, labelsElement: $('labels'), overlayElement: $('overlay'),
+      onDeviceLost: () => {
+        deviceLost = true;
+        loading.fatal('The graphics device was lost.', '<p>Reload the page to continue.</p>');
+      },
     });
     if (typeof store.setCapabilities === 'function') {
       store.setCapabilities({ ...(view.capabilities || {}), backend: view.backend, webgpu: view.backend === 'webgpu' });
@@ -204,7 +215,7 @@ export async function startApp(deps = null, { query = new URLSearchParams(locati
       view, canvas, settings: store,
       extent: { minX: 0, maxX: worldX(tip + 1), minZ: 0, maxZ: worldZ(grid.rows) },
       canFly: !touchOnly,
-      onInspect: (x, y) => inspectAt(x, y),
+      onInspect: (x, y) => clickAt(x, y),
       onNotice: notice,
       onPad: (action) => {
         if (action === 'craft') cycleCraft();
@@ -216,7 +227,7 @@ export async function startApp(deps = null, { query = new URLSearchParams(locati
         document.body.classList.toggle('flight', mode === 'flight');
         document.body.classList.toggle('plane', mode === 'plane');
         applyDetail(mode);
-        if (timeline) timeline.setFly(mode === 'flight');
+        if (timeline) timeline.setFly(mode !== 'map');
         // Called inside the key press or click that takes off, so the browser lets the sound start.
         if (mode === 'plane') planeSound.start();
         else planeSound.stop();
@@ -230,12 +241,15 @@ export async function startApp(deps = null, { query = new URLSearchParams(locati
     // The craft models and the coins need the real scene; dev pages with a stub view run without them.
     const planeModel = view.scene ? createPlaneModel({ scene: view.scene }) : null;
     const coinModels = view.scene ? createCoins({ scene: view.scene }) : null;
+    // Transaction ribbons (ui/tx.js); dev shells without a scene get a stand-in that draws nothing.
+    const txRibbons = view.scene ? createTxRibbons() : { set() {}, update() {}, highlight() {}, pulse() {}, picks: new Float32Array(0), highlighted: -1, vertices: 0 };
+    if (txRibbons.object3d) view.scene.add(txRibbons.object3d);
     const planeHud = createPlaneHud({
       container: $('planehud'), nose: $('plane-nose'), keys: $('planekeys'), pops: $('funpops'), camera: view.camera, canvas, grid,
       rows: replay.rows, blocktimes: replay.blocktimes, settings: store, sound: planeSound,
     });
 
-    // ---- Fun: crafts and Stack sats (ui/fun-menu.js, ui/stack-sats.js) ------------------------
+    // ---- Fly menu: crafts and Stack sats (ui/fun-menu.js, ui/stack-sats.js) -------------------
     const funData = loadFun();
     controls.setCraft(funData.craft);
     const game = createStackSats({ rows: replay.rows });
@@ -247,6 +261,7 @@ export async function startApp(deps = null, { query = new URLSearchParams(locati
       onCraft: (id) => setCraft(id),
       onPlay: (kind) => {
         if (kind === 'stack-sats') startRun();
+        else if (kind === 'camera') controls.setMode('flight');
         else if (controls.mode !== 'plane') controls.setMode('plane');
       },
     });
@@ -326,10 +341,42 @@ export async function startApp(deps = null, { query = new URLSearchParams(locati
     const inspector = createInspector({
       container: $('inspector'), marker: $('marker'), replay, grid, rows: replay.rows, blocktimes: replay.blocktimes,
       axis, explorerBase, link2d: endpoints.link2d, local: endpoints.local,
-      onSelect: () => selectionChanged(), onClose: () => selectionChanged(),
+      onSelect: () => selectionChanged(),
+      onClose: () => {
+        selectionChanged();
+        txView.showCard();
+      },
+      onTrace: (created, sat, spent) => txView.trace(created, sat, spent),
       onShare: () => openShare('cell'),
       camera: view.camera, canvas, heightAt: (x, z) => view.heightAt(x, z),
       owners: () => ownerInfo(),
+    });
+    // A transaction (ui/tx.js): its card takes the inspector's panel while no cell is inspected.
+    const txView = createTxView({
+      container: $('inspector'), ribbons: txRibbons, camera: view.camera, canvas, heightAt: (x, z) => view.heightAt(x, z),
+      rows: replay.rows, blocktimes: replay.blocktimes, apiBase: explorerBase, local: endpoints.local,
+      seek: (b) => seekPlacingCamera(b), pause: () => playback.pause(), getBlock: () => replay.block,
+      poseLookingAt: (target, o) => controls.poseLookingAt(target, o),
+      flyTo: (pose) => {
+        if (controls.mode !== 'map') controls.setMode('map');
+        return controls.flyTo(pose);
+      },
+      cameraFollows: () => follow.active, trailMax: () => store.get('tx.trail'), ribbonMax: () => store.get('tx.ribbons'), dustMax: () => store.get('tx.dust'), txShape: () => store.get('tx.shape'),
+      // A placeholder's top: the cell's height with these coins (sat each) back in it, in the height measure.
+      ghostTop: (x, z, sats) => {
+        const measure = store.get('amp.measure');
+        const extra = measure === 'count' ? sats.length : sats.reduce((s, v) => s + (measure === 'value' ? v / 1e8 : Math.max(1, v / 5e8)), 0);
+        return view.heightWith(x, z, extra);
+      },
+      lightGround: () => groundLight(), inspectorOpen: () => inspector.isOpen, closeInspector: () => inspector.close(),
+      onChange: () => selectionChanged(), onShare: () => openShare('tx'), onRender: () => view.invalidate?.(),
+      signature: () => (view.terrain?.drawSignature ? view.terrain.drawSignature() : ''), notice,
+      owners: {
+        available: () => !!owners.manifest, lit: () => owners.visible.length > 0, tip: () => owners.manifest.tip, kind: () => owners.kind,
+        entities: () => owners.display, bytes: () => owners.manifest.files.long.bytes,
+        lookup: (points) => replay.ownersOf({ url: owners.url, manifest: owners.manifest, points }),
+        light: (id) => setOwnersVisible([...owners.visible, id]),
+      },
     });
     // What the pointer (the crosshair in flight mode) is aimed at, from local data only, in a
     // card docked under the HUD.
@@ -347,7 +394,9 @@ export async function startApp(deps = null, { query = new URLSearchParams(locati
     // until it has, the Owners button stays hidden and a link's own= waits for it.
     // The many small owners (ownerGroup) are lit only together, as Other exchanges in one colour:
     // display gives them its colour, slots their first member's code, and links name them once.
-    const owners = { url: null, manifest: null, visible: [], pending: null, group: [], display: null, slots: null };
+    // Type data (/types/index.json, docs/landscape-types.md) is a second dataset of the same form.
+    // One of the two is lit at a time: sets holds both, and the fields beside it are the lit one's.
+    const owners = { url: null, manifest: null, visible: [], pending: null, group: [], display: null, slots: null, kind: 'owners', sets: [], loading: 2 };
     const ownerIndex = (id) => (owners.manifest ? owners.manifest.entities.findIndex((e) => e.id === id) : -1);
     const groupIds = () => owners.group.map((i) => owners.manifest.entities[i].id);
     /** Entity ids to light for these ids: Other exchanges or any of its members stands for all of them. */
@@ -372,19 +421,26 @@ export async function startApp(deps = null, { query = new URLSearchParams(locati
     }
     function ownersState() {
       const meta = replay.meta && replay.meta.owners;
-      return { manifest: owners.manifest, group: owners.group, visible: new Set(owners.visible), meta: meta && !meta.error ? meta : null, block: replay.block,
+      return { manifest: owners.manifest, group: owners.group, sets: owners.sets, visible: new Set(owners.visible), meta: meta && !meta.error ? meta : null, block: replay.block,
         loading: owners.visible.length > 0 && !(meta && meta.active !== undefined) };
     }
     // The worker's owner layer: the lit entities and whether the rest is hidden (owners.only) or flat (owners.flat).
     const sendOwners = () => replay.setOwners({ url: owners.url, manifest: owners.manifest, visible: owners.visible.map(ownerIndex),
       slots: owners.slots, only: owners.visible.length > 0 && !!store.get('owners.only'),
       flat: owners.visible.length > 0 && !!store.get('owners.flat') });
-    /** Lights exactly these owners (entity ids; unknown ones are ignored). */
+    /** Lights exactly these owners or types (entity ids; unknown ones are ignored). The first known id picks the dataset. */
     function setOwnersVisible(ids) {
-      if (!owners.manifest) {
-        owners.pending = ownerIds(ids);
+      const wanted = ownerIds(ids);
+      const set = owners.sets.find((s) => wanted.some((id) => (id === OTHER_OWNERS.id ? s.group.length > 0 : s.manifest.entities.some((e) => e.id === id))));
+      if (!set && owners.loading && (wanted.length || !owners.manifest)) {
+        owners.pending = wanted;
         return;
       }
+      if (set && set.manifest !== owners.manifest) {
+        owners.visible = [];
+        Object.assign(owners, set);
+      }
+      if (!owners.manifest) return;
       const list = expandOwnerIds(ids);
       if (list.join(',') === owners.visible.join(',')) return;
       owners.visible = list;
@@ -392,7 +448,8 @@ export async function startApp(deps = null, { query = new URLSearchParams(locati
       sendOwners();
       view.setOwners(indices.length ? owners.display.map((e) => e.color) : null);
       const grouped = indices.filter((i) => owners.group.includes(i));
-      legend.setOwners([...indices.filter((i) => !grouped.includes(i)).map((i) => owners.manifest.entities[i]), ...(grouped.length ? [OTHER_OWNERS] : [])]);
+      legend.setOwners([...indices.filter((i) => !grouped.includes(i)).map((i) => owners.manifest.entities[i]), ...(grouped.length ? [OTHER_OWNERS] : [])],
+        owners.kind === 'types' ? 'Types' : 'Owners');
       if (timeline) timeline.setOwners(indices.length > 0);
       ownersMenu.update(ownersState());
       selectionChanged();
@@ -402,7 +459,8 @@ export async function startApp(deps = null, { query = new URLSearchParams(locati
       store,
       onToggle: (id, on) => {
         const ids = expandOwnerIds([id]);
-        setOwnersVisible(on ? [...owners.visible, ...ids] : owners.visible.filter((x) => !ids.includes(x)));
+        if (on && !ids.length) setOwnersVisible([id]); // the other dataset: it replaces what is lit
+        else setOwnersVisible(on ? [...owners.visible, ...ids] : owners.visible.filter((x) => !ids.includes(x)));
       },
     });
     function toggleOwnersMenu() {
@@ -448,7 +506,8 @@ export async function startApp(deps = null, { query = new URLSearchParams(locati
         cellDescription = 'Blocks ' + fmtInt(first) + '–' + fmtInt(last) + ' · ' + amount;
       }
       const snapshot = { block: replay.block, cam: controls.getPose(), follow: follow.active, own: sharedOwnerIds(),
-        settings: store.viewURL(), cell, cellDescription, date: isoUtc(replay.blocktimes[replay.block]), playing: state.playing };
+        settings: store.viewURL(), cell, cellDescription, date: isoUtc(replay.blocktimes[replay.block]), playing: state.playing,
+        tx: txView.txid, txDescription: txView.description };
       if (pause) {
         playback.pause();
         if (controls.mode !== 'map') controls.setMode('map');
@@ -462,6 +521,7 @@ export async function startApp(deps = null, { query = new URLSearchParams(locati
     timeline = createTimeline({
       container: $('timeline'), tip, blocktimes: replay.blocktimes, playback,
       onSeek: (b) => playback.seek(b),
+      onTx: (txid) => txView.open(txid).catch((err) => notice(err.message || String(err), 'warn', 'tx')),
       onNotice: notice,
       onPlaces: () => {
         funMenu.close();
@@ -471,10 +531,13 @@ export async function startApp(deps = null, { query = new URLSearchParams(locati
       onSettings: () => togglePanel(),
       onHelp: () => help.toggle(),
       onFollow: () => setFollow(!follow.active),
-      onFly: touchOnly ? null : () => controls.toggleFlight(),
-      onFun: touchOnly ? null : () => {
-        // The menu needs the cursor: land first, as G, P and H do.
-        if (controls.mode === 'plane') controls.setMode('map');
+      onFly: touchOnly ? null : () => {
+        // Lit while flying: a click lands. In map mode it opens the Fly menu.
+        if (controls.mode !== 'map') {
+          funMenu.close();
+          controls.setMode('map');
+          return;
+        }
         placesMenu.close();
         ownersMenu.close();
         funMenu.toggle();
@@ -485,21 +548,29 @@ export async function startApp(deps = null, { query = new URLSearchParams(locati
     });
     timeline.setSound(sound.on);
     sound.onChange((on) => timeline.setSound(on));
-    ownersUrl(location.href).then(async (url) => {
+    const loadOwnerSet = (kind, root) => ownersUrl(location.href, undefined, root).then(async (url) => {
       if (!url) return;
       const r = await fetch(new URL('owners.json', url).href, { cache: 'no-cache' });
       if (!r.ok) throw new Error('owners.json: HTTP ' + r.status);
-      owners.manifest = checkOwnerManifest(await r.json());
-      owners.url = url;
-      owners.group = ownerGroup(owners.manifest.entities);
-      owners.display = owners.manifest.entities.map((e, i) => (owners.group.includes(i) ? { ...e, color: OTHER_OWNERS.color } : e));
-      owners.slots = owners.group.length ? owners.manifest.entities.map((e, i) => (owners.group.includes(i) ? owners.group[0] : i)) : null;
+      const manifest = checkOwnerManifest(await r.json());
+      const group = kind === 'owners' ? ownerGroup(manifest.entities) : [];
+      const set = { kind, url, manifest, group,
+        display: manifest.entities.map((e, i) => (group.includes(i) ? { ...e, color: OTHER_OWNERS.color } : e)),
+        slots: group.length ? manifest.entities.map((e, i) => (group.includes(i) ? group[0] : i)) : null };
+      owners.sets.push(set);
+      owners.sets.sort((a, b) => (a.kind < b.kind ? -1 : 1)); // Owners, then Types
+      if (!owners.manifest || (kind === 'owners' && !owners.visible.length)) Object.assign(owners, set);
       timeline.setOwnersAvailable(true);
       help.setOwners(true);
+      ownersMenu.update(ownersState());
+    }).catch((err) => console.warn(kind + ' data unavailable:', err && err.message ? err.message : err)).finally(() => {
+      owners.loading--;
       const pending = owners.pending;
       owners.pending = null;
       if (pending && pending.length) setOwnersVisible(pending);
-    }).catch((err) => console.warn('owner data unavailable:', err && err.message ? err.message : err));
+    });
+    loadOwnerSet('owners', '/owners/');
+    loadOwnerSet('types', '/types/');
 
     /** Turn Follow tip on or off; on, the camera stays put and moves on with the tip from here. */
     function setFollow(on, { quiet = false } = {}) {
@@ -556,12 +627,15 @@ export async function startApp(deps = null, { query = new URLSearchParams(locati
     }
     applyDisplay();
 
-    // Axis labels are light text for the usual dark ground; on a light one (Paper) they turn dark.
-    function applyLabelInk() {
+    // Axis labels are light text for the usual dark ground; on a light one (Paper) they turn dark,
+    // and so do a transaction's outputs (ui/tx.js).
+    function groundLight() {
       const hex = /^#([0-9a-f]{6})$/i.exec(String(store.get('color.ground')));
       const n = hex ? parseInt(hex[1], 16) : 0;
-      const luma = (0.2126 * ((n >> 16) & 255) + 0.7152 * ((n >> 8) & 255) + 0.0722 * (n & 255)) / 255;
-      $('labels').classList.toggle('lbl-on-light', luma > 0.6);
+      return (0.2126 * ((n >> 16) & 255) + 0.7152 * ((n >> 8) & 255) + 0.0722 * (n & 255)) / 255 > 0.6;
+    }
+    function applyLabelInk() {
+      $('labels').classList.toggle('lbl-on-light', groundLight());
     }
     applyLabelInk();
 
@@ -569,9 +643,10 @@ export async function startApp(deps = null, { query = new URLSearchParams(locati
       const ids = new Set(changes.map((c) => c.id));
       if (ids.has('amp.measure') || ids.has('color.measure')) applyMeasures();
       if (ids.has('color.ground')) applyLabelInk();
+      txView.refresh();
       if (ids.has('amp.heatHalfLife')) replay.setHeatHalfLife(store.get('amp.heatHalfLife'));
       if ((ids.has('owners.only') || ids.has('owners.flat')) && owners.visible.length) sendOwners();
-      if (ids.has('owners.only') || ids.has('owners.flat') || ids.has('owners.dim')) ownersMenu.update(ownersState());
+      if (ids.has('owners.only') || ids.has('owners.flat') || ids.has('owners.dim') || ids.has('geo.columnWidth')) ownersMenu.update(ownersState());
       if (ids.has('geo.tileBudget')) replay.setMaxResidentTiles(store.get('geo.tileBudget'));
       if (ids.has('display.hud')) dismissed.delete('hud');
       if (ids.has('display.legend')) dismissed.delete('legend');
@@ -603,7 +678,11 @@ export async function startApp(deps = null, { query = new URLSearchParams(locati
       // camera afterwards.
       if (controls.mode === 'plane') follow.hold(frame.block);
       else follow.frame(frame.block);
-      if (!frame.partial && frame.block != null) gotData = true;
+      if (!frame.partial && frame.block != null && !gotData) {
+        gotData = true;
+        // The first complete frame uploads its tiles; resolution scaling waits for the frames after it.
+        view.holdScaling(1500);
+      }
       hook.lastFrame = { seq: frame.seq, block: frame.block, reason: frame.reason, partial: frame.partial, full: (frame.full || []).length, deltas: frame.deltas && frame.deltas.ids ? frame.deltas.ids.length : 0, stats: frame.stats };
     });
 
@@ -730,6 +809,11 @@ export async function startApp(deps = null, { query = new URLSearchParams(locati
       return opened;
     }
 
+    // A click or the I key on a transaction's ribbon hops along its coin; anywhere else opens the cell.
+    function clickAt(x, y) {
+      return txView.clickAt(x, y) ? null : inspectAt(x, y);
+    }
+
     // On phones the inspector is a sheet over the bottom (portrait) or the right (landscape) of
     // the view. When it covers the tapped cell, slide the view so the cell shows beside it.
     function keepClearOfSheet(hit, x, y) {
@@ -751,14 +835,15 @@ export async function startApp(deps = null, { query = new URLSearchParams(locati
     // Plane mode is not shared: a link made while flying opens in map mode at the camera.
     const shareMode = () => (controls.mode === 'plane' ? 'map' : controls.mode);
     // The address is a link to the view: it carries the look and its settings, not the quality.
-    const currentHash = () => encodeHash({ block: replay.block, mode: shareMode(), cam: controls.getPose(), follow: follow.active, cell: inspector.isOpen ? inspector.selection : null, own: sharedOwnerIds() }, store.viewURL());
-    const viewState = () => ({ b: replay.block, cam: controls.getPose(), mode: shareMode(), follow: follow.active, cell: inspector.isOpen ? inspector.selection : null, own: sharedOwnerIds() });
+    const currentHash = () => encodeHash({ block: replay.block, mode: shareMode(), cam: controls.getPose(), follow: follow.active, cell: inspector.isOpen ? inspector.selection : null, tx: txView.txid, own: sharedOwnerIds() }, store.viewURL());
+    const viewState = () => ({ b: replay.block, cam: controls.getPose(), mode: shareMode(), follow: follow.active, cell: inspector.isOpen ? inspector.selection : null, tx: txView.txid, own: sharedOwnerIds() });
     let restoringHash = true, hashRestoreId = 0;
     async function restoreLinkedView(h) {
       const my = ++hashRestoreId;
       restoringHash = true;
       hook.linkReady = false;
       playback.pause();
+      if (!h.tx) txView.close();
       inspector.close();
       const cell = h.cell && Number.isInteger(h.cell.col) && Number.isInteger(h.cell.row) &&
         h.cell.col >= 0 && h.cell.col < grid.l0Columns && h.cell.row >= 0 && h.cell.row < grid.rows ? h.cell : null;
@@ -773,6 +858,10 @@ export async function startApp(deps = null, { query = new URLSearchParams(locati
         if (my !== hashRestoreId) return;
         if (cell) await inspector.open({ l0Col: cell.col, l0Row: cell.row, shared: true,
           x: worldX((cell.col + .5) * grid.blocksPerColumn), z: worldZ(cell.row + .5) });
+        if (my !== hashRestoreId) return;
+        // A transaction link shows the linked block (its own by default) and, without a camera, frames it.
+        const txBlock = 'linkBlock' in h ? h.linkBlock : h.block;
+        if (h.tx) await txView.open(h.tx, { block: Number.isInteger(txBlock) ? clamp(txBlock, 0, tip) : null, own: true, frame: !h.cam });
         if (my !== hashRestoreId) return;
         if (h.play && !h.cell) playback.play();
       } finally {
@@ -818,105 +907,9 @@ export async function startApp(deps = null, { query = new URLSearchParams(locati
     });
 
     // ---- keyboard -------------------------------------------------------------------
-    window.addEventListener('keydown', (e) => {
-      if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || share.open) return;
-      if (isTypingTarget(e.target) || (e.target && e.target.closest && e.target.closest('#panel input, #panel select, #panel textarea'))) return;
-      if (help.open && !['Escape', 'KeyH', 'Slash'].includes(e.code)) return;
-      switch (e.code) {
-        case 'Space':
-          e.preventDefault();
-          playback.toggle();
-          break;
-        case 'BracketLeft':
-          e.preventDefault();
-          playback.step(e.shiftKey ? -STEP_LARGE : -1);
-          break;
-        case 'BracketRight':
-          e.preventDefault();
-          playback.step(e.shiftKey ? STEP_LARGE : 1);
-          break;
-        case 'Digit0':
-        case 'Digit1':
-        case 'Digit2':
-        case 'Digit3':
-        case 'Digit4': {
-          const s = speedById(SPEED_KEYS[e.code]);
-          playback.setSpeed(s.id);
-          notice('Speed ' + s.label, 'info', 'speed');
-          break;
-        }
-        case 'KeyI': {
-          // In plane mode, inspect where the nose points (its circle), else as the controls say.
-          const p = (controls.mode === 'plane' && planeHud.noseClient()) || controls.inspectPoint();
-          if (p) inspectAt(p.x, p.y);
-          break;
-        }
-        case 'KeyF':
-          controls.toggleFlight();
-          break;
-        case 'KeyT':
-          if (!touchOnly) {
-            funMenu.close();
-            controls.togglePlane();
-          }
-          break;
-        case 'KeyC':
-          if (!touchOnly) cycleCraft();
-          break;
-        case 'Enter':
-        case 'NumpadEnter':
-          // A focused button (the end card's Again, a menu item) or link handles Enter itself.
-          if (e.target && e.target.closest && e.target.closest('a, button')) break;
-          if (!touchOnly && controls.mode === 'plane') {
-            e.preventDefault();
-            startRun();
-          }
-          break;
-        case 'KeyN':
-          setFollow(!follow.active);
-          break;
-        case 'KeyM':
-          toggleSound();
-          break;
-        case 'KeyG':
-          // Panels need the cursor: leave plane mode (and its pointer lock) first.
-          if (controls.mode === 'plane') controls.setMode('map');
-          funMenu.close();
-          togglePanel();
-          break;
-        case 'KeyP':
-          if (controls.mode === 'plane') controls.setMode('map');
-          funMenu.close();
-          ownersMenu.close();
-          placesMenu.toggle();
-          break;
-        case 'KeyO':
-          toggleOwnersMenu();
-          break;
-        case 'KeyH':
-          if (controls.mode === 'plane') controls.setMode('map');
-          funMenu.close();
-          help.toggle();
-          break;
-        case 'Slash':
-          if (e.shiftKey) {
-            if (controls.mode === 'plane') controls.setMode('map');
-            funMenu.close();
-            help.toggle();
-          }
-          break;
-        case 'Escape':
-          if (controls.mode !== 'map') controls.setMode('map');
-          else if (help.open) help.close();
-          else if (funMenu.open) funMenu.close();
-          else if (placesMenu.open) placesMenu.close();
-          else if (ownersMenu.open) ownersMenu.close();
-          else if (inspector.isOpen) inspector.close();
-          else if (panelOpen()) togglePanel(false);
-          break;
-        default:
-      }
-    });
+    const keyTargets = { playback, controls, planeHud, follow, help, share, inspector, tx: txView, funMenu, placesMenu, ownersMenu, touchOnly,
+      notice, inspectAt: clickAt, cycleCraft, startRun, setFollow, toggleSound, togglePanel, panelOpen, toggleOwnersMenu };
+    window.addEventListener('keydown', (e) => handleKey(e, keyTargets));
     // Browsers may keep the sound suspended until a gesture; any key press or click retries.
     window.addEventListener('keydown', () => sound.unlock(), true);
     window.addEventListener('pointerdown', () => sound.unlock(), true);
@@ -945,17 +938,18 @@ export async function startApp(deps = null, { query = new URLSearchParams(locati
       : defaultStartBlock(tip, replay.snapshotBlocks || []);
     stage = 'seek';
     loading.set('Replaying to block ' + fmtInt(startBlock));
-    restoreLinkedView({ ...initial, block: startBlock }).catch((err) => {
+    restoreLinkedView({ ...initial, block: startBlock, linkBlock: initial.block }).catch((err) => {
       hook.error = String(err && err.message ? err.message : err);
       notice('Seek failed: ' + hook.error, 'error');
     });
 
     Object.assign(hook, {
-      settings: store, replay, view, controls, playback, panel, manifest, grid,
+      settings: store, replay, view, controls, playback, panel, manifest, grid, tx: txView,
       ui: { hud, timeline, legend, minimap, inspector, share, hover, placesMenu, ownersMenu, help, toast, funMenu, funCard },
       owners: {
         get manifest() { return owners.manifest; },
         get visible() { return owners.visible.slice(); },
+        get sets() { return owners.sets; },
         set: (ids) => setOwnersVisible(ids),
       },
       seek: (b) => playback.seek(b),
@@ -1054,82 +1048,79 @@ export async function startApp(deps = null, { query = new URLSearchParams(locati
       idle: () => !replay.busy && !playback.state.op && replay.block != null,
     });
 
-    let last = performance.now();
     let lastDesired = '';
     let lastBlockSeen = null;
-    let errors = 0;
-    const seenErrors = new Map(); // message -> last time logged (dedupe per 5 s)
-    function frame(now) {
-      requestAnimationFrame(frame);
-      const dt = clamp((now - last) / 1000, 0, 0.1);
-      last = now;
-      try {
-        // Follow tip before the controls, so their update draws the shifted camera. Plane mode
-        // holds it, so following resumes from wherever the camera lands.
-        if (controls.mode === 'plane') follow.hold(replay.block);
-        else {
-          const dx = follow.step(dt);
-          if (dx !== 0) controls.shiftX(dx);
-        }
-        controls.update(dt);
-        // Stack sats steps once the craft has taken off; otherwise only the coin fades advance.
-        const flying = controls.mode === 'plane' && !controls.takingOff ? controls.plane : null;
-        const ev = stepStackSats(game, game.running ? flying : null, dt, { ground, extent: groundExtent });
-        for (const c of ev.collected) {
-          planeHud.pop('+' + fmtAmount(c.value));
-          planeSound.coin();
-        }
-        if (ev.ended) finishRun();
-        if (coinModels) coinModels.update(game);
-        if (planeModel) planeModel.update(controls.plane, dt);
-        planeHud.update(controls.plane, replay.block, game);
-        planeSound.update(controls.plane);
-        playback.tick(dt);
-        const u = view.update(dt);
-        const desired = u && u.desiredTiles;
-        if (desired) {
-          const key = desired.join(',');
-          if (key !== lastDesired) {
-            lastDesired = key;
-            replay.setTiles(desired);
-          }
-        }
-        const r = view.render();
-        if (r && typeof r.catch === 'function') r.catch((err) => console.error('render', err));
-        if (gotData && !hook.ready) {
-          hook.ready = true;
-          loading.done();
-          if (startup && startup.notice) notice(startup.notice, 'info', 'startup');
-          if (touchOnly) toast.show('Drag to pan \u00b7 pinch to zoom \u00b7 twist to turn \u00b7 two fingers up or down to tilt \u00b7 tap to inspect', 'info', 'touch-hint', 6500);
-        }
-        const block = replay.block;
-        const pstate = playback.state;
-        hud.update({ block, meta: replay.meta, playback: pstate, status: lastStatus, backend: view.backend, preset: store.preset, scale: view.stats && view.stats.scale });
-        timeline.update(block, pstate);
-        if (block !== lastBlockSeen) {
-          lastBlockSeen = block;
-          inspector.onBlock(block, { playing: pstate.playing });
-        }
-        inspector.updateMarker();
-        hover.update(now);
-        syncPanel();
-        if (!$('minimap').hidden) minimap.draw({ block, pose: controls.getPose(), footprint: controls.footprint() });
-        syncHash(now);
-        errors = 0;
-      } catch (err) {
-        errors++;
-        const msg = err && err.message ? err.message : String(err);
-        const lastLogged = seenErrors.get(msg);
-        if (lastLogged === undefined || now - lastLogged > 5000) {
-          seenErrors.set(msg, now);
-          console.error('frame', err);
-          notice('Frame error: ' + msg, 'error', 'frame-error');
-        }
-        hook.frameError = { message: msg, count: errors };
-        if (!hook.ready && errors === 30) loading.problem('The renderer fails on every frame: ' + msg);
+    // One display frame of the app, in order: camera, games, playback, view, then the interface.
+    function step(dt, now) {
+      if (deviceLost) return;
+      // Follow tip before the controls, so their update draws the shifted camera. Plane mode
+      // holds it, so following resumes from wherever the camera lands.
+      if (controls.mode === 'plane') follow.hold(replay.block);
+      else {
+        const dx = follow.step(dt);
+        if (dx !== 0) controls.shiftX(dx);
       }
+      controls.update(dt);
+      // Stack sats steps once the craft has taken off; otherwise only the coin fades advance.
+      const flying = controls.mode === 'plane' && !controls.takingOff ? controls.plane : null;
+      const ev = stepStackSats(game, game.running ? flying : null, dt, { ground, extent: groundExtent });
+      for (const c of ev.collected) {
+        planeHud.pop('+' + fmtAmount(c.value));
+        planeSound.coin();
+      }
+      if (ev.ended) finishRun();
+      if (coinModels) coinModels.update(game);
+      if (planeModel) planeModel.update(controls.plane, dt);
+      planeHud.update(controls.plane, replay.block, game);
+      planeSound.update(controls.plane);
+      playback.tick(dt);
+      const u = view.update(dt);
+      const desired = u && u.desiredTiles;
+      if (desired) {
+        const key = desired.join(',');
+        if (key !== lastDesired) {
+          lastDesired = key;
+          replay.setTiles(desired);
+        }
+      }
+      const pstate = playback.state;
+      // Frames that must be drawn whatever the camera does; otherwise the view skips frames
+      // that would repeat the last one (render/idle.js).
+      // The transaction's pulse animates too.
+      const txBusy = txView.update(now);
+      const active = !hook.ready || pstate.playing || !!pstate.op || replay.busy || controls.mode === 'plane' || game.running ||
+        game.coins.length > 0 || txBusy;
+      const r = view.render(active);
+      if (r && typeof r.catch === 'function') r.catch((err) => console.error('render', err));
+      if (gotData && !hook.ready) {
+        hook.ready = true;
+        loading.done();
+        if (startup && startup.notice) notice(startup.notice, 'info', 'startup');
+        if (touchOnly) toast.show('Drag to pan \u00b7 pinch to zoom \u00b7 twist to turn \u00b7 two fingers up or down to tilt \u00b7 tap to inspect', 'info', 'touch-hint', 6500);
+      }
+      const block = replay.block;
+      hud.update({ block, meta: replay.meta, playback: pstate, status: lastStatus, backend: view.backend, preset: store.preset, scale: view.stats && view.stats.scale });
+      timeline.update(block, pstate);
+      if (block !== lastBlockSeen) {
+        lastBlockSeen = block;
+        inspector.onBlock(block, { playing: pstate.playing });
+      }
+      inspector.updateMarker();
+      hover.update(now);
+      syncPanel();
+      if (!$('minimap').hidden) minimap.draw({ block, pose: controls.getPose(), footprint: controls.footprint() });
+      syncHash(now);
     }
-    requestAnimationFrame(frame);
+    startFrameLoop(step, {
+      onError(err, { message, count, logged }) {
+        if (logged) {
+          console.error('frame', err);
+          notice('Frame error: ' + message, 'error', 'frame-error');
+        }
+        hook.frameError = { message, count };
+        if (!hook.ready && count === 30) loading.problem('The renderer fails on every frame: ' + message);
+      },
+    });
     return hook;
   } catch (err) {
     hook.error = String(err && err.stack ? err.stack : err);

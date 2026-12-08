@@ -1,7 +1,8 @@
-// Fun menu (landscape/SPEC.md §8), opened by the timeline's Fun button: choose the craft
-// (plane, bird or jet; remembered, the menu stays open) and take off in free flight or start
-// Stack sats, which shows the current craft's best stack. Plus the Stack sats end card, shown
-// when a run's minute is up: the stack, the coins, the best for that craft and Again / Land.
+// Fly menu (landscape/SPEC.md §8), opened by the timeline's Fly button: choose the craft
+// (plane, bird or jet; remembered, the menu stays open) and take off in free flight, start
+// Stack sats, which shows the current craft's best stack, or fly the camera itself. Plus the
+// Stack sats end card, shown when a run's minute is up: the stack, the coins, the best for that
+// craft and Again / Land.
 
 import { CRAFT_ORDER, craftSpec } from './plane.js';
 import { fmtStack } from './stack-sats.js';
@@ -15,7 +16,7 @@ export const CRAFT_BLURBS = Object.freeze({
 
 /**
  * container: #fun. getCraft() -> craft id; getBest(craft) -> { sats, coins } or null;
- * onCraft(id) when a craft is chosen; onPlay('free' | 'stack-sats') after the menu closes.
+ * onCraft(id) when a craft is chosen; onPlay('free' | 'stack-sats' | 'camera') after the menu closes.
  */
 export function createFunMenu({ container, getCraft, getBest, onCraft, onPlay }) {
   container.hidden = true;
@@ -34,10 +35,12 @@ export function createFunMenu({ container, getCraft, getBest, onCraft, onPlay })
       '<span class="pl-title">Fly anywhere, time keeps running</span><span class="pl-meta">T</span></button>' +
       '<button type="button" class="pl-item fn-play" data-play="stack-sats"><span class="pl-key">Stack sats</span>' +
       '<span class="pl-title">60 s to follow coin trails and grab coins on the tallest columns; each is worth its row\u2019s amount</span>' +
-      '<span class="pl-meta">' + (best ? 'Best ' + escapeHtml(fmtStack(best.sats)) : 'No stack yet') + '</span></button>';
+      '<span class="pl-meta">' + (best ? 'Best ' + escapeHtml(fmtStack(best.sats)) : 'No stack yet') + '</span></button>' +
+      '<button type="button" class="pl-item fn-play" data-play="camera"><span class="pl-key">Camera</span>' +
+      '<span class="pl-title">No craft: mouse to look, W A S D to move</span><span class="pl-meta">F</span></button>';
     container.innerHTML =
       '<div class="pl-col"><h3>Craft <span>how it flies</span></h3>' + crafts + '</div>' +
-      '<div class="pl-col"><h3>Play <span>takes off from the centre of the view</span></h3>' + play + '</div>' +
+      '<div class="pl-col"><h3>Fly <span>from the centre of the view</span></h3>' + play + '</div>' +
       '<p class="fn-foot">Esc lands \u00b7 C changes craft in flight \u00b7 Enter starts Stack sats</p>';
   }
   render();
@@ -58,7 +61,7 @@ export function createFunMenu({ container, getCraft, getBest, onCraft, onPlay })
   });
   const onDoc = (e) => {
     if (container.hidden) return;
-    if (container.contains(e.target) || e.target.closest('[data-act="fun"]')) return;
+    if (container.contains(e.target) || e.target.closest('[data-act="fly"]')) return;
     api.close();
   };
   document.addEventListener('pointerdown', onDoc);

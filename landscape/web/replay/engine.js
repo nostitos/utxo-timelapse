@@ -6,7 +6,7 @@ import { parseRowsBin } from '../data/axis.js';
 import {
   readSnapshotDirectory, snapshotPrefixBytes, decodeTileBlob, crc32,
 } from '../data/snapshot.js';
-import { DecodedBlock, decodeBlock } from './blk2.js';
+import { DecodedBlock, decodeBlock, decodeBlocktimesDelta } from './blk2.js';
 import { LandscapeState } from './state.js';
 import { FrameBuilder, measureCode } from './pack.js';
 import { ChunkStore } from './chunks.js';
@@ -98,13 +98,18 @@ export class ReplayEngine {
     const [chunkTable, rowsBuf, timesBuf] = await Promise.all([
       this.source.json(files.chunks || 'chunks.json'),
       this.source.bytes(files.rows || 'rows.bin'),
-      this.source.bytes(files.blocktimes || 'blocktimes.bin'),
+      // Datasets built since November 2026 also carry the block times delta-coded (half the bytes).
+      this.source.bytes(files.blocktimesDelta || files.blocktimes || 'blocktimes.bin'),
     ]);
     const rows = parseRowsBin(rowsBuf, grid.rows);
-    if (timesBuf.byteLength !== grid.numBlocks * 4) throw new Error('blocktimes.bin: ' + timesBuf.byteLength + ' bytes, expected ' + grid.numBlocks * 4);
-    const blocktimes = new Uint32Array(grid.numBlocks);
-    const tdv = new DataView(timesBuf.buffer, timesBuf.byteOffset, timesBuf.byteLength);
-    for (let i = 0; i < grid.numBlocks; i++) blocktimes[i] = tdv.getUint32(i * 4, true);
+    let blocktimes;
+    if (files.blocktimesDelta) blocktimes = decodeBlocktimesDelta(timesBuf, grid.numBlocks);
+    else {
+      if (timesBuf.byteLength !== grid.numBlocks * 4) throw new Error('blocktimes.bin: ' + timesBuf.byteLength + ' bytes, expected ' + grid.numBlocks * 4);
+      blocktimes = new Uint32Array(grid.numBlocks);
+      const tdv = new DataView(timesBuf.buffer, timesBuf.byteOffset, timesBuf.byteLength);
+      for (let i = 0; i < grid.numBlocks; i++) blocktimes[i] = tdv.getUint32(i * 4, true);
+    }
     const snaps = (manifest.snapshots || []).slice().sort((a, b) => a.block - b.block);
     if (!snaps.length || snaps[0].block !== 0) throw new Error('manifest: no snapshot at block 0');
     for (let i = 1; i < snaps.length; i++) {
@@ -161,6 +166,9 @@ export class ReplayEngine {
         break;
       case 'cell':
         this.cellReqs.push(m);
+        break;
+      case 'ownersOf':
+        this.ownersOf(m);
         break;
       case 'setTiles':
         this.setDesired(m.ids || []);
@@ -307,6 +315,23 @@ export class ReplayEngine {
     return this.ownersOn && o !== null && o.block === this.state.block ? o.cell(level, col, row) : null;
   }
 
+  /**
+   * {id, url, manifest, points}: the owner entity of each of a transaction's inputs and outputs
+   * (OwnerLedger.entitiesOf). Uses the owner layer's ledger, creating it (still off) when needed.
+   */
+  async ownersOf({ id, url, manifest, points }) {
+    try {
+      if (this.owners === null || this.ownersUrl !== url) {
+        if (this.ownersOn) throw new Error('another owner dataset is lit');
+        this.owners = new OwnerLedger({ grid: this.grid, minAmt: this.rows, manifest, fetchFile: (entry) => this.fetchOwnerFile(this.ownersSourceFor(url), entry) });
+        this.ownersUrl = url;
+      }
+      this.post({ type: 'ownersOfResult', id, entities: await this.owners.entitiesOf(points) });
+    } catch (err) {
+      this.post({ type: 'ownersOfResult', id, error: String((err && err.message) || err) });
+    }
+  }
+
   kick() {
     if (this.wakeResolve) {
       const r = this.wakeResolve;
@@ -321,6 +346,7 @@ export class ReplayEngine {
 
   dispose() {
     this.disposed = true;
+    if (this.chunks) this.chunks.ahead = null; // no new read-ahead downloads
     this.kick();
   }
 
@@ -600,6 +626,7 @@ export class ReplayEngine {
     let blocks = 0;
     let changes = 0;
     const t0 = now();
+    let waitMs = 0; // awaited chunk downloads and yields: wall time that is not replay work
     let lastChunk = -1;
     const total = Math.abs(to - from);
     while (b !== to) {
@@ -607,7 +634,9 @@ export class ReplayEngine {
       const blk = forward ? b + 1 : b;
       let rec = this.chunks.record(blk);
       if (rec === null) {
+        const w0 = now();
         await this.chunks.loadBlock(blk);
+        waitMs += now() - w0;
         if (isCancelled()) break;
         continue;
       }
@@ -638,18 +667,19 @@ export class ReplayEngine {
           if (onProgress) onProgress(b, total ? blocks / total : 1);
           await this.yieldTask();
           lastYield = now();
+          waitMs += lastYield - t;
           if (isCancelled()) break;
         }
       }
     }
-    const ms = now() - t0;
+    const ms = now() - t0 - waitMs;
     if (opts.counters) {
       opts.counters.blocks += blocks;
       opts.counters.changes += changes;
       opts.counters.applyMs += ms;
     }
     if (opts.rate && bytes > 262144 && ms > 1) this.rates[opts.rate] = ema(this.rates[opts.rate], bytes / ms);
-    this.lastReplay = { blocks, bytes, changes, ms };
+    this.lastReplay = { blocks, bytes, changes, ms, waitMs };
     return b;
   }
 
@@ -815,20 +845,23 @@ export class ReplayEngine {
       return;
     }
     const from = st.block;
+    let waited = 0; // advanceDone.ms is replay time: downloads and yields are left out
     if (this.ownersOn && target !== from) {
       // Owner files load ahead of playback; wait here only when the next one is missing.
       const span = this.owners.life;
       target = target > from ? Math.min(target, from + span) : Math.max(target, from - span);
       if (!this.owners.ready(from, target)) {
+        const w0 = now();
         try {
           await this.owners.ensure(from, target);
         } catch (err) {
           this.failOwners(err);
         }
+        waited += now() - w0;
       }
     }
     if (target === from) {
-      this.post({ type: 'advanceDone', id: req.id, block: from, reached: true, blocks: 0, ms: now() - t0 });
+      this.post({ type: 'advanceDone', id: req.id, block: from, reached: true, blocks: 0, ms: now() - t0 - waited });
       return;
     }
     const forward = target > from;
@@ -842,10 +875,12 @@ export class ReplayEngine {
         ahead: forward ? PLAY_AHEAD_CHUNKS : 2,
         isCancelled: () => this.seekReq !== null || this.disposed,
       });
+      waited += this.lastReplay.waitMs;
       if (reached === from && !this.seekReq) {
         reached = await this.replayRange(st.slotOf, from, forward ? from + 1 : from - 1, {
           totals: st.totals, heat: forward, counters: this.counters,
         });
+        waited += this.lastReplay.waitMs;
       }
     } catch (err) {
       this.post({ type: 'advanceDone', id: req.id, error: String(err && err.message || err) });
@@ -858,7 +893,7 @@ export class ReplayEngine {
       if (this.ownersOn) this.owners.prefetch(reached, reached + (forward ? 1 : -1) * (this.owners.life >> 1));
       this.emit('advance');
     }
-    this.post({ type: 'advanceDone', id: req.id, block: reached, reached: reached === target, blocks: Math.abs(reached - from), ms: now() - t0,
+    this.post({ type: 'advanceDone', id: req.id, block: reached, reached: reached === target, blocks: Math.abs(reached - from), ms: now() - t0 - waited,
       buffer: this.bufferInfo() });
   }
 

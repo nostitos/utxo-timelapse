@@ -145,6 +145,9 @@ class RowTable {
 
 public:
     [[nodiscard]] static auto fromFilm(FilmRows const& film) -> RowTable;
+    // A published rows.bin. The film's floating-point row math can round differently on another
+    // compiler or CPU, so a build that extends a published dataset uses the dataset's own table.
+    [[nodiscard]] static auto fromBytes(std::vector<uint8_t> const& bytes) -> RowTable;
     [[nodiscard]] auto minAmt(uint32_t row) const -> int64_t {
         return mMinAmt[row];
     }
@@ -313,6 +316,12 @@ auto compareSnapshot(Grid const& grid, SnapshotView const& view, std::array<Cell
 [[nodiscard]] auto readFileBytes(std::filesystem::path const& path) -> std::vector<uint8_t>;
 void writeFileDurable(std::filesystem::path const& path, void const* data, size_t size);
 
+// blocktimes-delta.bin (SPEC section 4): one unsigned LEB128 per block holding
+// zigzag(time[h] - time[h - 1]), with time[-1] = 0; about half of blocktimes.bin.
+[[nodiscard]] auto encodeBlockTimesDelta(std::vector<uint32_t> const& times) -> std::string;
+// Fails on a truncated varint, a time outside u32, a different block count or bytes left over.
+[[nodiscard]] auto decodeBlockTimesDelta(uint8_t const* data, size_t size, uint32_t numBlocks) -> std::vector<uint32_t>;
+
 struct BuildOptions {
     Cfg cfg{};
     std::filesystem::path out{};
@@ -320,6 +329,12 @@ struct BuildOptions {
     uint64_t snapshotIntervalBytes = kDefaultSnapshotIntervalBytes;
     uint64_t chunkBytes = kDefaultChunkBytes;
     unsigned threads = 0; // 0 = automatic
+    // Differential build: 'base' is a dataset directory holding at least manifest.json, chunks.json,
+    // blocktimes.bin and its tip snapshot. Only the new and changed chunks and snapshots are written to
+    // 'out', with all the metadata; the manifest lists every file, as a full build to the same tip
+    // would, and the base's chunk and snapshot settings apply. No history file is read.
+    std::optional<std::filesystem::path> base{};
+    bool checkBase = true; // rehash the base's chunks from the BLK first
 };
 void buildDataset(BuildOptions const& options);
 
@@ -336,5 +351,15 @@ struct VerifyOptions {
 };
 // Prints a summary; returns true when every check passed.
 auto verifyDataset(VerifyOptions const& options) -> bool;
+
+// Checks a differential build ('data', which needs only its new files) against its base: the base's
+// files are unchanged, every new file has its SHA-256, replaying the new chunks from the base's tip
+// snapshot gives every new snapshot and block time, and undoing them returns to the base's tip.
+struct DeltaVerifyOptions {
+    Cfg cfg{};
+    std::filesystem::path base{};
+    std::filesystem::path data{};
+};
+auto verifyDelta(DeltaVerifyOptions const& options) -> bool;
 
 } // namespace buv::landscape

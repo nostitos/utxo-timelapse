@@ -43,6 +43,10 @@ Edit a configuration such as `configs/buv_update.json` and set:
 - `checkpointFile`: optional UTXO checkpoint path.
 - `checkpointIntervalBlocks`: checkpoint interval; `0` disables periodic writes.
 
+- `utxoToChangeEndHeight`: optional. Default `0`, the node's tip. The last block to
+  process; the final checkpoint is written there. The automatic 3D update stops
+  six blocks short of the tip, so a short reorg cannot strand its checkpoint.
+
 - `allowBlkFileTruncate`: optional. Default `false`. When false, `utxo_to_change`
   refuses to open an existing non-empty `blkFile` with `std::ios::out`. Set
   `true` only when you intentionally want to overwrite the file.

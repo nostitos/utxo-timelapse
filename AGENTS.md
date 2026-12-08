@@ -2,6 +2,10 @@
 
 The root is the Git repository. The C++ executable remains named `buv`; the public project is **UTXO Timelapse**. Use [GLOSSARY.md](GLOSSARY.md) for canonical terms and [docs/README.md](docs/README.md) for build/operations commands.
 
+## Purpose and priorities
+
+This project is a research lab for making educational Bitcoin videos. It is no longer run as a public-facing service. Build every feature for the lab: take the highest throughput the machine, the node and the data can give, and prefer a setting or a constant that is easy to raise over a cap, rate limit or small default sized for anonymous visitors. When a limit exists only to protect a third party (mempool.space) or a weak device, say so beside it and keep it adjustable. The correctness and data rules below still hold. The public sites stay online: do not break them, and do not size new work for them.
+
 ## Architecture
 
 Bitcoin Core REST → `utxo_to_change` → `changes.blk1`, then two paths:
@@ -48,6 +52,7 @@ For a landscape change, run only the browser checks it touches (`landscape/tests
 
 - Preserve unrelated dirty work and local artifacts.
 - Do not modify/delete chain data, checkpoints or full renders unless that operation is requested. Keep `allowBlkFileTruncate=false` for routine updates.
+- The 3D landscape updates itself twice a week on the node ([docs/landscape-auto-update.md](docs/landscape-auto-update.md)): it extracts into the node's own BLK, publishes only the new files (`landscape_build -base`) and names the current dataset in the R2 object `landscape/current.json`, so a deploy no longer changes the dataset. Updates are differential: never rebuild a full dataset or copy one to the Mac to publish. The Mac's BLK and local datasets follow with `scripts/landscape_local_update.py`. It never refreshes owner data.
 - v3 checkpoints preserve original creation heights and zero-satoshi outputs; resume requires the matching BLK size, tail and chain hash. Legacy caveats are historical, not current behavior.
 - A node checkpoint does not save renderer state. Optional `rendererCheckpointLoad` resumes the separate exact ledger; without it, a later start frame requires replay. See `docs/append-optimization.md` for input binding and warm-up rules.
 - Epoch-mode remapping rebuilds exact surviving contributions from the alive ledger. Do not replace this with raster averaging. Renderer, HUD, cloud inverse mapping and the guide demonstration must agree at integer pixels.
@@ -55,13 +60,14 @@ For a landscape change, run only the browser checks it touches (`landscape/tests
 - The HUD stays at the left. Do not claim pixel identity based on a lossy encode or claim a full outpoint from the compact lifecycle index.
 - Read section offsets from BUVHIST1; incremental updates can move arrays after records.
 - Routine history publication should use a fresh `historyDeltaFile` and the validated `history_publication_current.json` catalog, not rediscover spends with the full-scan publisher. See `docs/history-delta-publication.md`; promote the next catalog only after its release verifies.
+- The owner-data refresh (`scripts/landscape_owners.py` `extract` and `build`, and publishing owner data) is not part of a routine site or 3D update. `extract` currently rescans all 687,047 addresses, which takes about an hour, so always ask the founder before running any of those steps. A landscape release keeps the published owner data until then.
 - Verify process exits, final FFmpeg summary, frame counts, decoded boundary samples, and live playback. File growth alone is not success.
 
 ## Presentation and releases
 
 The guide uses real rendered frames and actual interface screenshots. Label upstream material and development comparisons. Preserve existing MIT copyright and license notices, archival-media provenance, and a scoped upstream acknowledgment in the technical credits. Keep product and marketing copy focused on this project's work; do not repeat upstream attribution in tweets, loading screens, help dialogs or guide footers.
 
-Keep local and cloud explorer HTML behavior/branding consistent. UI-only releases use a fresh immutable `sitePrefix` and release version while retaining video/history fields. GitHub Pages publishes only `site/`. Do not commit source datasets, full videos, private node config, credentials, diagnostics, `.wrangler/` or legacy deployment copies.
+Keep local and cloud explorer HTML behavior/branding consistent. UI-only releases use a fresh immutable `sitePrefix` and release version while retaining video/history fields. GitHub Pages publishes only `site/`. Do not commit source datasets, full videos, private node config, credentials, diagnostics, `.wrangler/` or legacy deployment copies. Films are made locally. `landscape/film/` (film sources, research and review notes), the capture tool `landscape/tools/capture/` and its test `landscape/tests/capture-tx.test.mjs` are ignored and never committed to this repository. `landscape/film/` keeps its own history in a local Git repository inside that folder.
 
 `site/assets/manifest.json` records curated preview provenance. `scripts/build_site_media.py` extracts from an existing master by integer frame index; it must not rerender or mutate the source. See `site/README.md` for budgets and screenshot provenance. Self-host fonts and preserve their licenses.
 

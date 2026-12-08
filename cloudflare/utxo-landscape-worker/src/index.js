@@ -1,20 +1,30 @@
 // UTXO Timelapse Landscape at 3d.bitcointimelapse.com.
 //
 // Serves the static app (Workers Static Assets, binding ASSETS), the immutable landscape
-// dataset from the private R2 bucket (landscape/<id>/… at /dataset/<id>/…), the owner
+// dataset from the private R2 bucket (landscape/<id>/… at /dataset/<id>/…, its snapshots and
+// chunks stored once for every dataset at landscape/blobs/<sha256>), the owner
 // highlight data (landscape/owners/<id>/… at /owners/<id>/…), and the cell lifecycle API
-// (/api/landscape/cell), which reuses the 2D explorer's history shards and query code. The
-// guide's film, too large for a static asset, comes from the same bucket
-// (landscape/guide/film/… at /guide/film/…). See README.md.
+// (/api/landscape/cell), which reuses the 2D explorer's history shards and query code, and the
+// transaction lookups (/api/landscape/tx and /api/landscape/txid), which reuse its Bitcoin
+// lookup code up to this dataset's tip. The guide's film, too large for a static asset, comes
+// from the same bucket
+// (landscape/guide/film/… at /guide/film/…). The current dataset is the one the R2 object
+// landscape/current.json names (data.js), or release.js's without it. See README.md.
 import { RELEASE } from './release.js';
+import { dataLoader, dataRelease } from './data.js';
 import { lifecycleJson } from '../../utxo-video-worker/src/history.js';
 import { CONFIG } from '../../utxo-video-worker/src/mapping.js';
+import { serveObject, parseRange, etagMatches } from '../../utxo-video-worker/src/r2_object.js';
+import { txQuery, txResponse, txidResponse } from '../../utxo-video-worker/src/bitcoin.js';
 
 export const BLOCKS_PER_COLUMN = 64;
 export const ROWS = 2072;
-const EDGE_CACHE_MAX_BYTES = 8 * 1024 * 1024;
 const DATASET_ID = /^d\d{1,7}-\d{8}$/;
-const DATASET_FILE = /^(?:manifest\.json|rows\.bin|blocktimes\.bin|chunks\.json|chunks\/\d{5}\.bin|snapshots\/\d{7}\.bin)$/;
+const DATASET_FILE = /^(?:manifest\.json|rows\.bin|blocktimes\.bin|blocktimes-delta\.bin|chunks\.json|chunks\/\d{5}\.bin|snapshots\/\d{7}\.bin)$/;
+// Snapshots and chunks are shared by every dataset that contains them, under the SHA-256 that
+// the dataset's manifest.json and chunks.json record, so a new dataset stores only new files.
+const BLOB_FILE = /^(?:chunks\/\d{5}|snapshots\/\d{7})\.bin$/;
+const SHA256 = /^[0-9a-f]{64}$/;
 const OWNERS_ID = /^o\d{1,7}-\d{8}$/;
 const OWNERS_FILE = /^(?:owners\.json|long\.bin|short\/\d{4}\.bin)$/;
 // Films named with their content hash, so they are immutable like the dataset.
@@ -25,21 +35,34 @@ const GUIDE_ALIAS = /^\/guide(?:\/(?:index\.html?)?|\.html?)?$/i;
 const INT64_MAX_AS_JSON = 9223372036854776000; // C++ INT64_MAX after JSON's double conversion (as /api/pixel)
 
 const CONTENT_TYPES = { json: 'application/json', bin: 'application/octet-stream', mp4: 'video/mp4' };
+// Change chunks and the delta-coded block times are read whole and shrink by about a third when
+// compressed. Cloudflare compresses responses by content type and leaves application/octet-stream
+// alone, so these are labelled with a binary type it does compress; the app reads them as bytes.
+// Snapshots stay octet-stream: they are read in ranges (206), which are never compressed.
+const COMPRESSED_FILE = /^(?:chunks\/\d{5}\.bin|blocktimes-delta\.bin)$/;
 
-export function datasetIds() {
-  return [RELEASE.dataset.id, ...RELEASE.retainedDatasetIds];
+const loadData = dataLoader(RELEASE);
+
+/** Servable dataset ids: the current one first (data: a dataRelease, release.js's by default). */
+export function datasetIds(data = dataRelease(RELEASE)) {
+  return data.datasetIds;
 }
 
 export function ownersIds() {
   return [...(RELEASE.owners ? [RELEASE.owners.id] : []), ...RELEASE.retainedOwnersIds];
 }
 
-export function contentSecurityPolicy() {
+export function typesIds() {
+  return [...(RELEASE.types ? [RELEASE.types.id] : []), ...RELEASE.retainedTypesIds];
+}
+
+/** mapHash: the CSP hash of the page's inline import map (index.html's by default). */
+export function contentSecurityPolicy(mapHash = RELEASE.importMapHash) {
   return [
     "default-src 'self'",
     // Cloudflare Web Analytics: the edge injects its beacon script, which reports to
     // cloudflareinsights.com. It loads with CORS, as cross-origin isolation requires.
-    "script-src 'self' '" + RELEASE.importMapHash + "' https://static.cloudflareinsights.com",
+    "script-src 'self' '" + mapHash + "' https://static.cloudflareinsights.com",
     "style-src 'self' 'unsafe-inline'",
     "worker-src 'self'",
     "connect-src 'self' https://cloudflareinsights.com",
@@ -84,142 +107,57 @@ export function isGuidePage(path) {
     !path.slice(path.lastIndexOf('/') + 1).includes('.');
 }
 
-/**
- * Parses a Range header against an object size. Returns null for "whole object" (no header,
- * or a form this server does not support, such as multiple ranges, which RFC 9110 allows a
- * server to ignore), undefined for an unsatisfiable single range, else {offset, length}.
- */
-export function parseRange(value, size) {
-  if (!value) return null;
-  const m = /^bytes=(\d*)-(\d*)$/.exec(value.trim());
-  if (!m || (!m[1] && !m[2])) return null;
-  if (!m[1]) {
-    const suffix = Number(m[2]);
-    if (!Number.isSafeInteger(suffix) || suffix <= 0 || size === 0) return undefined;
-    const start = Math.max(0, size - suffix);
-    return { offset: start, length: size - start };
-  }
-  const start = Number(m[1]);
-  let end = m[2] ? Number(m[2]) : size - 1;
-  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start >= size || end < start) return undefined;
-  end = Math.min(end, size - 1);
-  return { offset: start, length: end - start + 1 };
+/** A dataset, owner or film file: an immutable R2 object (../../utxo-video-worker/src/r2_object.js). */
+function serveFile(request, env, ctx, key, file) {
+  const contentType = COMPRESSED_FILE.test(file) ? 'application/x-protobuf'
+    : CONTENT_TYPES[file.slice(file.lastIndexOf('.') + 1)] || 'application/octet-stream';
+  return serveObject(request, env, ctx, key, { contentType, secure: securityHeaders });
 }
 
-function etagMatches(header, etag) {
-  if (!header) return false;
-  if (header.trim() === '*') return true;
-  const strip = (t) => t.trim().replace(/^W\//, '');
-  return header.split(',').some((t) => strip(t) === strip(etag));
-}
-
-function datasetHeaders(file, size, etag) {
-  const ext = file.slice(file.lastIndexOf('.') + 1);
-  return {
-    'Content-Type': CONTENT_TYPES[ext] || 'application/octet-stream',
-    'Cache-Control': 'public, max-age=31536000, immutable',
-    ETag: etag,
-    'Accept-Ranges': 'bytes',
-    'Access-Control-Allow-Origin': '*',
-    'Access-Control-Expose-Headers': 'Accept-Ranges, Content-Length, Content-Range, ETag',
-    'Cross-Origin-Resource-Policy': 'cross-origin',
-    'X-Object-Size': String(size),
-  };
-}
-
-function datasetResponse(status, body, base, range, size) {
-  const headers = { ...base };
-  if (range) {
-    headers['Content-Range'] = 'bytes ' + range.offset + '-' + (range.offset + range.length - 1) + '/' + size;
-    headers['Content-Length'] = String(range.length);
-  } else if (status === 200) {
-    headers['Content-Length'] = String(size);
-  }
-  delete headers['X-Object-Size'];
-  return respond(body, status, headers);
-}
-
-/** Edge-cache key for a dataset object or one closed byte range of it (same hostname as the request). */
-function cacheKeyFor(request, key, range) {
-  const u = new URL(request.url);
-  u.pathname = '/__landscape-cache/' + key;
-  u.search = '?r=' + (range ? range.offset + '-' + (range.offset + range.length - 1) : 'all');
-  return new Request(u.toString(), { method: 'GET' });
-}
-
-/** Explicit "bytes=a-b" ranges can be looked up in the edge cache before the object size is known. */
-function explicitRange(value) {
-  const m = value ? /^bytes=(\d+)-(\d+)$/.exec(value.trim()) : null;
-  if (!m) return null;
-  const a = Number(m[1]);
-  const b = Number(m[2]);
-  return Number.isSafeInteger(a) && Number.isSafeInteger(b) && b >= a ? { offset: a, length: b - a + 1 } : null;
-}
-
-/** An immutable R2 object (a dataset or owner file, or the guide's film) with single ranges, ETag and 304. */
-async function serveObject(request, env, ctx, key, file) {
-  const rangeHeader = request.headers.get('Range');
-  const isGet = request.method === 'GET';
-  const cache = globalThis.caches && caches.default;
-
-  // Fast path: a cached whole object or cached closed range (immutable, so no R2 call).
-  const early = rangeHeader ? explicitRange(rangeHeader) : null;
-  if (cache && isGet && (!rangeHeader || early)) {
-    const hit = await cache.match(cacheKeyFor(request, key, early));
-    if (hit) {
-      const size = Number(hit.headers.get('X-Object-Size'));
-      const etag = hit.headers.get('ETag');
-      const base = datasetHeaders(file, size, etag);
-      if (etagMatches(request.headers.get('If-None-Match'), etag)) return datasetResponse(304, null, base, null, size);
-      return datasetResponse(early ? 206 : 200, hit.body, base, early, size);
-    }
-  }
-
-  const meta = await env.VIDEO_BUCKET.head(key);
-  if (!meta) return notFound();
-  const size = meta.size;
-  const base = datasetHeaders(file, size, meta.httpEtag);
-  if (etagMatches(request.headers.get('If-None-Match'), meta.httpEtag)) return datasetResponse(304, null, base, null, size);
-  const range = parseRange(rangeHeader, size);
-  if (range === undefined) {
-    return respond(null, 416, { 'Content-Range': 'bytes */' + size, 'Accept-Ranges': 'bytes', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' });
-  }
-  const status = range ? 206 : 200;
-  if (!isGet) return datasetResponse(status, null, base, range, size);
-  const object = await env.VIDEO_BUCKET.get(key, range ? { range } : undefined);
-  if (!object) return notFound();
-  const length = range ? range.length : size;
-  let body = object.body;
-  if (cache && length <= EDGE_CACHE_MAX_BYTES) {
-    const [client, stored] = body.tee();
-    body = client;
-    const storedHeaders = new Headers({
-      'Content-Type': base['Content-Type'], 'Cache-Control': 'public, max-age=31536000, immutable',
-      ETag: meta.httpEtag, 'X-Object-Size': String(size), 'Content-Length': String(length),
-    });
-    ctx.waitUntil(cache.put(cacheKeyFor(request, key, range), new Response(stored, { status: 200, headers: storedHeaders })));
-  }
-  return datasetResponse(status, body, base, range, size);
-}
-
-function datasetIndex() {
-  const current = RELEASE.dataset;
+function datasetIndex(data) {
+  const current = data.dataset;
   return {
     format: 'utxo-landscape-index-1',
     version: RELEASE.version,
     current: { id: current.id, url: '/dataset/' + current.id + '/', tip: current.tip },
-    datasets: datasetIds().map((id) => ({ id, url: '/dataset/' + id + '/' })),
+    datasets: datasetIds(data).map((id) => ({ id, url: '/dataset/' + id + '/' })),
   };
+}
+
+const blobTables = new Map();
+/** file -> SHA-256 of one dataset's snapshots and chunks, read once per isolate. */
+function blobTable(env, id) {
+  let table = blobTables.get(id);
+  if (!table) {
+    table = Promise.all(['manifest.json', 'chunks.json'].map(async (name) => {
+      const object = await env.VIDEO_BUCKET.get('landscape/' + id + '/' + name);
+      if (!object) throw new Error(id + '/' + name + ' is unavailable');
+      return object.json();
+    })).then(([manifest, chunks]) => new Map([...manifest.snapshots, ...chunks.chunks].map((e) => [e.file, e.sha256])))
+      .catch((err) => {
+        blobTables.delete(id);
+        throw err;
+      });
+    blobTables.set(id, table);
+  }
+  return table;
+}
+
+/** R2 key of an allowed dataset file, or null for a snapshot or chunk the dataset does not list. */
+async function datasetKey(env, id, file) {
+  if (!BLOB_FILE.test(file)) return 'landscape/' + id + '/' + file;
+  const sha = (await blobTable(env, id)).get(file);
+  return SHA256.test(sha || '') ? 'landscape/blobs/' + sha : null;
 }
 
 // ---- cell lifecycle API -------------------------------------------------------------------
 
 let rowsPromise = null;
-/** minAmt[r] of the current dataset (landscape/<id>/rows.bin): the compiled C++ row table. */
-async function rowTable(env) {
+/** minAmt[r] from a dataset's landscape/<id>/rows.bin: the compiled C++ row table, the same in every dataset. */
+async function rowTable(env, id) {
   if (!rowsPromise) {
     rowsPromise = (async () => {
-      const object = await env.VIDEO_BUCKET.get('landscape/' + RELEASE.dataset.id + '/rows.bin');
+      const object = await env.VIDEO_BUCKET.get('landscape/' + id + '/rows.bin');
       if (!object) throw new Error('rows.bin is unavailable');
       const buffer = await object.arrayBuffer();
       if (buffer.byteLength !== ROWS * 8) throw new Error('bad rows.bin length');
@@ -244,46 +182,83 @@ export function rowRange(minAmt, r) {
   return hi >= lo ? [lo, hi] : null;
 }
 
-export async function cellResponse(url, env) {
+/** {block, col, row} of a cell request, block at most the history's last, or {error}; tip is the dataset's. */
+export function cellQuery(url, tip = RELEASE.dataset.tip) {
   const raw = ['block', 'col', 'row'].map((n) => url.searchParams.get(n));
-  if (raw.some((v) => v === null || !/^\d{1,10}$/.test(v))) return json({ error: 'block, col, row must be non-negative integers' }, 400);
-  const [rawBlock, col, row] = raw.map(Number);
-  const numBlocks = CONFIG.numBlocks;
-  if (col >= Math.ceil(numBlocks / BLOCKS_PER_COLUMN)) return json({ error: 'col outside the landscape' }, 400);
-  if (row >= ROWS) return json({ error: 'row outside the landscape' }, 400);
-  const block = Math.min(rawBlock, numBlocks - 1);
+  if (raw.some((v) => v === null || !/^\d{1,10}$/.test(v))) return { error: 'block, col, row must be non-negative integers' };
+  const [block, col, row] = raw.map(Number);
+  if (col >= Math.ceil((tip + 1) / BLOCKS_PER_COLUMN)) return { error: 'col outside the landscape' };
+  if (row >= ROWS) return { error: 'row outside the landscape' };
+  return { block: Math.min(block, CONFIG.numBlocks - 1), col, row };
+}
+
+export async function cellResponse({ block, col, row }, env, id = RELEASE.dataset.id) {
+  const tip = CONFIG.numBlocks - 1; // the history's last block, which a 3D-only update passes
   const h1 = col * BLOCKS_PER_COLUMN;
-  const h2 = Math.min(h1 + BLOCKS_PER_COLUMN - 1, numBlocks - 1);
+  const h2 = Math.min(h1 + BLOCKS_PER_COLUMN - 1, tip);
   const lead = { col, row };
-  const sats = rowRange(await rowTable(env), row);
+  const sats = rowRange(await rowTable(env, id), row);
   if (!sats) return json({ ...lead, blockRange: null, satRange: null, count: 0, utxos: [] });
+  if (h1 > tip) return json({ ...lead, block, cutoffBlock: tip, blockRange: null, satRange: sats, count: 0, utxos: [] });
   return lifecycleJson(env, { block, heights: [h1, h2], sats, row, lead });
 }
 
-function tokenBucket(ip) {
+// Per IP and kind: [rate per second, burst], unless the var CELL_RATE, TX_RATE or NODE_RATE
+// ("rate,burst", wrangler.toml) says otherwise. A whole transaction lookup asks mempool.space
+// once (the spenders; the node answers the rest): tx and txid share the bucket that protects
+// mempool.space. A lookup without the spenders ('node') asks the node alone.
+const RATES = { cell: [8, 20], tx: [2, 30], node: [8, 20] };
+function tokenBucket(ip, kind = 'cell', env = null) {
   const now = Date.now();
-  const [rate, burst] = [8, 20];
-  const entry = tokenBucket.entries.get(ip) || { tokens: burst, at: now };
+  const set = String(env?.[kind.toUpperCase() + '_RATE'] ?? '').split(',').map(Number);
+  const [rate, burst] = set.length === 2 && set.every((n) => n > 0) ? set : RATES[kind];
+  const key = kind + ':' + ip;
+  const entry = tokenBucket.entries.get(key) || { tokens: burst, at: now };
   entry.tokens = Math.min(burst, entry.tokens + ((now - entry.at) / 1000) * rate);
   entry.at = now;
   const allowed = entry.tokens >= 1;
   if (allowed) entry.tokens -= 1;
-  tokenBucket.entries.set(ip, entry);
+  tokenBucket.entries.set(key, entry);
   if (tokenBucket.entries.size > 10000) tokenBucket.entries.clear();
   return allowed;
 }
 tokenBucket.entries = new Map();
 
-async function cachedCell(request, env, ctx, url) {
+const rateLimited = () => respond(JSON.stringify({ error: 'rate limited' }), 429, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'Retry-After': '1' });
+
+/**
+ * A transaction lookup (ui/tx.js), cached for 30 days under the release and dataset (tag), so a new
+ * tip refreshes what counts as unspent. key is the validated query; only a lookup that misses the
+ * cache spends a token of kind.
+ */
+async function cachedLookup(request, ctx, key, produce, kind, env, tag) {
   const cache = globalThis.caches && caches.default;
-  const keyUrl = new URL(url);
-  keyUrl.searchParams.set('__release', RELEASE.version);
+  const cacheKey = new Request(new URL('/api/landscape/' + key + '&__release=' + tag, request.url).toString(), { method: 'GET' });
+  if (cache) {
+    const hit = await cache.match(cacheKey);
+    if (hit) return respond(hit.body, hit.status, Object.fromEntries(hit.headers));
+  }
+  if (!tokenBucket(request.headers.get('CF-Connecting-IP') || 'unknown', kind, env)) return rateLimited();
+  const produced = await produce();
+  const text = await produced.text();
+  if (!produced.ok) return respond(text, produced.status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+  const headers = { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=2592000, s-maxage=2592000' };
+  if (cache) ctx.waitUntil(cache.put(cacheKey, new Response(text, { headers })));
+  return respond(text, 200, headers);
+}
+
+async function cachedCell(request, env, ctx, url, data) {
+  const q = cellQuery(url, data.dataset.tip);
+  if (q.error) return json({ error: q.error }, 400);
+  const cache = globalThis.caches && caches.default;
+  // The validated query alone is the key: extra parameters and blocks past the history share one entry.
+  const keyUrl = new URL('/api/landscape/cell?block=' + q.block + '&col=' + q.col + '&row=' + q.row + '&__release=' + data.cacheTag, url);
   const cacheKey = new Request(keyUrl.toString(), { method: 'GET' });
   if (cache) {
     const hit = await cache.match(cacheKey);
     if (hit) return respond(hit.body, hit.status, Object.fromEntries(hit.headers));
   }
-  const produced = await cellResponse(url, env);
+  const produced = await cellResponse(q, env, data.dataset.id);
   if (!produced.ok) return respond(produced.body, produced.status, Object.fromEntries(produced.headers));
   const text = await produced.text();
   const headers = { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=86400, s-maxage=86400' };
@@ -311,7 +286,59 @@ function assetResponse(response, pathname) {
 }
 
 async function serveAsset(request, env) {
-  return assetResponse(await env.ASSETS.fetch(request), new URL(request.url).pathname);
+  const pathname = new URL(request.url).pathname;
+  const hash = pathname === '/' ? await appHash(env) : null;
+  if (!hash) return assetResponse(await env.ASSETS.fetch(request), pathname);
+  // The app shell names this deployment's files by content hash. Rewritten, it carries no
+  // validator, so a browser never keeps a copy that names an older deployment's files.
+  const headers = new Headers(request.headers);
+  headers.delete('If-None-Match');
+  headers.delete('If-Modified-Since');
+  const shell = await env.ASSETS.fetch(new Request(request.url, { method: request.method, headers }));
+  if (shell.status !== 200) return assetResponse(shell, pathname);
+  // The shell also names its release (ui/hud.js and ui/help.js show it), so a tab says which code it runs.
+  const html = (await shell.text()).replace(APP_LINKS, '$1="/app/' + hash + '/$2"').replaceAll('"./vendor/', '"/app/' + hash + '/vendor/')
+    .replace('<html ', '<html data-release="' + RELEASE.version + '" ');
+  const out = assetResponse(new Response(request.method === 'HEAD' ? null : html, shell), pathname);
+  for (const name of ['ETag', 'Last-Modified', 'Content-Length']) out.headers.delete(name);
+  // The rewritten import map has its own hash, which the policy allows instead of index.html's.
+  const map = /<script type="importmap">([\s\S]*?)<\/script>/.exec(html);
+  if (map) {
+    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(map[1])));
+    out.headers.set('Content-Security-Policy', contentSecurityPolicy('sha256-' + btoa(String.fromCharCode(...digest))));
+  }
+  return out;
+}
+
+// The app shell's own references to app files (landscape/web/index.html); its import map's
+// "./vendor/" addresses are rewritten too.
+const APP_LINKS = /(src|href)="\.\/(entry\.js|app\.css|fonts\/fonts\.css)"/g;
+let appHashPromise = null;
+/** Content hash of the deployed app files (landscape/tools/app-hash.mjs, run at deploy), or null. */
+function appHash(env) {
+  appHashPromise ??= env.ASSETS.fetch(new Request('https://assets.local/app-hash.txt'))
+    .then(async (r) => {
+      const text = r.ok ? (await r.text()).trim() : '';
+      return /^[0-9a-f]{16}$/.test(text) ? text : null;
+    })
+    .catch(() => null);
+  return appHashPromise;
+}
+
+/**
+ * /app/<hash>/<file>: an app file. Under the current hash its bytes never change, so browsers keep
+ * it as immutable; an older tab's hash gets today's file, revalidated like any asset.
+ */
+async function serveAppFile(request, env, hash, file) {
+  if (/^(?:guide|dev)\//.test(file) || file.split('/').some((p) => p.startsWith('.'))) return notFound();
+  const url = new URL(request.url);
+  url.pathname = '/' + file;
+  const asset = await env.ASSETS.fetch(new Request(url, request));
+  const out = assetResponse(asset, url.pathname);
+  if (hash === await appHash(env) && (asset.status === 200 || asset.status === 304)) {
+    out.headers.set('Cache-Control', 'public, max-age=31536000, immutable');
+  }
+  return out;
 }
 
 // Guide media (<video>, <audio>, <track>): Workers Static Assets ignores Range, and Safari only
@@ -419,29 +446,52 @@ export async function handle(request, env, ctx) {
   }
   if (path === '/health') return respond('ok\n', 200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
   if (path === '/robots.txt') {
-    return respond('User-agent: *\nAllow: /\nDisallow: /dataset/\nDisallow: /owners/\nDisallow: /api/\n', 200,
+    return respond('User-agent: *\nAllow: /\nDisallow: /dataset/\nDisallow: /owners/\nDisallow: /types/\nDisallow: /api/\n', 200,
       { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'public, max-age=86400' });
   }
-  if (path === '/dataset/index.json') return json(datasetIndex());
+  if (path === '/dataset/index.json') return json(datasetIndex(await loadData(env)));
   if (path.startsWith('/dataset/')) {
     const m = /^\/dataset\/([^/]+)\/(.+)$/.exec(path);
-    if (!m || !DATASET_ID.test(m[1]) || !datasetIds().includes(m[1]) || !DATASET_FILE.test(m[2])) return notFound();
-    return serveObject(request, env, ctx, 'landscape/' + m[1] + '/' + m[2], m[2]);
+    if (!m || !DATASET_ID.test(m[1]) || !DATASET_FILE.test(m[2]) || !datasetIds(await loadData(env)).includes(m[1])) return notFound();
+    const key = await datasetKey(env, m[1], m[2]);
+    return key ? serveFile(request, env, ctx, key, m[2]) : notFound();
   }
-  if (path === '/owners/index.json') {
-    const owners = RELEASE.owners;
-    return owners ? json({ id: owners.id, url: '/owners/' + owners.id + '/', tip: owners.tip }) : notFound();
-  }
-  if (path.startsWith('/owners/')) {
-    const m = /^\/owners\/([^/]+)\/(.+)$/.exec(path);
-    if (!m || !OWNERS_ID.test(m[1]) || !ownersIds().includes(m[1]) || !OWNERS_FILE.test(m[2])) return notFound();
-    return serveObject(request, env, ctx, 'landscape/owners/' + m[1] + '/' + m[2], m[2]);
+  // Owner data and type data are the same files under two names.
+  for (const [name, current, ids] of [['owners', RELEASE.owners, ownersIds()], ['types', RELEASE.types, typesIds()]]) {
+    if (path === '/' + name + '/index.json') {
+      return current ? json({ id: current.id, url: '/' + name + '/' + current.id + '/', tip: current.tip }) : notFound();
+    }
+    if (path.startsWith('/' + name + '/')) {
+      const m = /^\/[a-z]+\/([^/]+)\/(.+)$/.exec(path);
+      if (!m || !OWNERS_ID.test(m[1]) || !ids.includes(m[1]) || !OWNERS_FILE.test(m[2])) return notFound();
+      return serveFile(request, env, ctx, 'landscape/' + name + '/' + m[1] + '/' + m[2], m[2]);
+    }
   }
   if (path === '/api/landscape/cell') {
     if (request.method !== 'GET') return json({ error: 'method not allowed' }, 405);
     const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
-    if (!tokenBucket(ip)) return respond(JSON.stringify({ error: 'rate limited' }), 429, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'Retry-After': '1' });
-    return cachedCell(request, env, ctx, url);
+    if (!tokenBucket(ip, 'cell', env)) return respond(JSON.stringify({ error: 'rate limited' }), 429, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'Retry-After': '1' });
+    return cachedCell(request, env, ctx, url, await loadData(env));
+  }
+  if (path === '/api/landscape/tx') {
+    if (request.method !== 'GET') return json({ error: 'method not allowed' }, 405);
+    const q = txQuery(url);
+    if (q.error) return json({ error: q.error }, 400);
+    // spends=0 leaves the spenders out: the node answers alone, several times faster (Follow a coin back).
+    const partial = url.searchParams.get('spends') === '0';
+    const data = await loadData(env);
+    return cachedLookup(request, ctx, 'tx?txid=' + q.txid + (partial ? '&spends=0' : ''),
+      () => txResponse(env, q, { tip: data.dataset.tip, latest: 'the latest block of this landscape', spends: !partial, dataset: data.dataset }),
+      partial ? 'node' : 'tx', env, data.cacheTag);
+  }
+  if (path === '/api/landscape/txid') {
+    if (request.method !== 'GET') return json({ error: 'method not allowed' }, 405);
+    const [height, satoshi] = ['height', 'satoshi'].map((n) => url.searchParams.get(n) || '');
+    // Malformed queries get txidResponse's own 400 without reaching mempool.space or the cache.
+    if (!/^\d{1,10}$/.test(height) || !/^\d{1,16}$/.test(satoshi)) return respond(await (await txidResponse(url)).text(), 400, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    const data = await loadData(env);
+    return cachedLookup(request, ctx, 'txid?height=' + Number(height) + '&satoshi=' + Number(satoshi),
+      () => txidResponse(url, data.dataset.tip, env), 'tx', env, data.cacheTag);
   }
   if (path.startsWith('/api/')) return json({ error: 'not found' }, 404);
   if (path === '/explorer/' || path === '/explorer.html') {
@@ -455,8 +505,10 @@ export async function handle(request, env, ctx) {
     return serveAsset(new Request(app, request), env);
   }
   if (path !== '/guide/' && GUIDE_ALIAS.test(path)) return toGuide(url);
+  const appFile = /^\/app\/([0-9a-f]{16})\/(.+)$/.exec(path);
+  if (appFile) return serveAppFile(request, env, appFile[1], appFile[2]);
   const film = GUIDE_FILM.exec(path);
-  if (film) return serveObject(request, env, ctx, 'landscape/guide/film/' + film[1], film[1]);
+  if (film) return serveFile(request, env, ctx, 'landscape/guide/film/' + film[1], film[1]);
   if (GUIDE_MEDIA.test(path)) return serveGuideMedia(request, env, path);
   const asset = await serveAsset(request, env);
   // A mistyped or retired page under the guide (/guide/views, /Guide/places/) opens the guide;

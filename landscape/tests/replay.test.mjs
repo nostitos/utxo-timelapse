@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { existsSync, openSync, readSync, closeSync, readFileSync } from 'node:fs';
 import { gridFromManifest, SLOT_CELLS, tileInfo } from '../web/data/grid.js';
 import { rowOfAmount, parseRowsBin } from '../web/data/axis.js';
-import { DecodedBlock, decodeBlock, encodeBlock, indexRecords } from '../web/replay/blk2.js';
+import { DecodedBlock, decodeBlock, encodeBlock, indexRecords, decodeBlocktimesDelta } from '../web/replay/blk2.js';
 import {
   crc32, encodeTileBlob, decodeTileBlob, buildSnapshotFile, parseSnapshotHeader, parseSnapshotDirectory,
   snapshotPrefixBytes, checkSnapshotHeader, readSnapshotDirectory,
@@ -15,7 +15,7 @@ import { LandscapeState, TileSlot, makeApplier, makeGenericApplier, markDirty, D
 import { FrameBuilder, packFull, measureCode } from '../web/replay/pack.js';
 import { planSeek, snapshotAtOrBelow } from '../web/replay/planner.js';
 import { ChunkStore } from '../web/replay/chunks.js';
-import { rng, syntheticChain, ReferenceState, cppLikeRows, fileSource } from './replay-fixtures.mjs';
+import { rng, syntheticChain, ReferenceState, cppLikeRows, fileSource, encodeBlocktimesDelta } from './replay-fixtures.mjs';
 
 const BLK = '/Volumes/4T Data/buv_render/changes.blk1.full964k';
 const HAVE_BLK = existsSync(BLK) && existsSync(BLK + '.idx');
@@ -163,6 +163,22 @@ test('BLK2 encode/decode round trip on synthetic blocks', () => {
   joined.set(r1);
   joined.set(r2, r1.length);
   assert.throws(() => indexRecords(joined, 3), /consecutive/);
+});
+
+test('blocktimes-delta.bin decodes to the block times and rejects a wrong count or stray bytes', () => {
+  // Times run backwards at times; the first delta is the whole genesis time; u32 extremes.
+  const times = [1231006505, 1231469665, 1231469744, 1231469600, 0, 4294967295, 1231470988];
+  const u8 = encodeBlocktimesDelta(times);
+  assert.ok(u8.length < times.length * 4);
+  assert.deepEqual([...decodeBlocktimesDelta(u8, times.length)], times);
+  assert.throws(() => decodeBlocktimesDelta(u8, times.length + 1), /6 bytes|7 blocks, expected 8/);
+  assert.throws(() => decodeBlocktimesDelta(u8, times.length - 1), /bytes after block 5/);
+  assert.throws(() => decodeBlocktimesDelta(u8.subarray(0, u8.length - 1), times.length), /truncated|past the buffer/);
+  assert.throws(() => decodeBlocktimesDelta(Uint8Array.of(0x80), 1), /truncated|past the buffer/);
+  const r = rng(11);
+  const real = [];
+  for (let h = 0, t = 1231006505; h < 5000; h++) real.push((t += Math.round(600 + (r() - 0.45) * 1200)));
+  assert.deepEqual([...decodeBlocktimesDelta(encodeBlocktimesDelta(real), real.length)], real);
 });
 
 // -------------------------------------------------------------- snapshot
@@ -449,7 +465,18 @@ test('row walk in apply equals binary-search rows on real blocks', { skip: !HAVE
 test('unrolled and generic appliers agree on cells, heat, dirty lists and totals', () => {
   const blocks = syntheticChain({ numBlocks: 40000, seed: 17, maxCreate: 7 });
   const grid = gridFromManifest({ numBlocks: 966828 });
-  const recs = blocks.map((b) => encodeBlock(b.height + 900000, b.changes.map(([s, h]) => [s, h + 900000])));
+  // The unrolled applier adds a run of changes of one cell as one sum, which is exact for
+  // integers below 2^53 as on a real chain: a 4,096th of the synthetic amounts keeps them there.
+  const real = (s) => Math.trunc(s / 4096) || Math.sign(s);
+  const recs = blocks.map((b) => encodeBlock(b.height + 900000, b.changes.map(([s, h]) => [real(s), h + 900000])));
+  // Dense blocks: runs ended by a new row, column or weight class, in the top row too, then
+  // spent with heat, spent under the owner filter, and undone.
+  const made = [1e5, 1e5, 1e5, 1e5 + 1, 5e8, 5e8, 5e8 + 1, 5e8 + 1, ROWS_JS[0], ROWS_JS[0] + 7];
+  const at = (h) => made.map((a) => [a, h]);
+  const spent = (h) => made.map((a) => [-a, h]);
+  recs.push(encodeBlock(940000, [...at(940000), ...at(940000)]), encodeBlock(940040, at(940040)),
+    encodeBlock(940041, [...spent(940000), ...spent(940040)]), encodeBlock(940042, spent(940000)), encodeBlock(940043, at(940043)));
+  const owned = () => new Map([[1e5, [940000, 940000]], [5e8 + 1, [940000]], [ROWS_JS[0], [940000]]]); // lit spends of block 940042
   const fast = makeApplier(grid, ROWS_JS);
   const slow = makeGenericApplier(grid, ROWS_JS);
   assert.notEqual(fast.toString(), slow.toString(), 'standard grid uses the unrolled applier');
@@ -468,9 +495,9 @@ test('unrolled and generic appliers agree on cells, heat, dirty lists and totals
   for (let k = 0; k < recs.length; k++) {
     decodeBlock(recs[k], 0, dec);
     const sign = k % 5 === 4 ? -1 : 1;
-    const heat = sign > 0 ? A.heatFor(900000 + k) : null;
-    const na = fast(dec, sign, A.slotOf, heat, A.totals);
-    const nb = slow(dec, sign, B.slotOf, heat ? B.heatFor(900000 + k) : null, B.totals);
+    const heat = (st) => (sign > 0 ? { ...st.heatFor(dec.height), owners: dec.height === 940042 ? owned() : null } : null);
+    const na = fast(dec, sign, A.slotOf, heat(A), A.totals);
+    const nb = slow(dec, sign, B.slotOf, heat(B), B.totals);
     assert.equal(na, nb);
     changes += na;
     if (k % 997 === 0) {

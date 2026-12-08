@@ -37,7 +37,7 @@ The full MP4 and its legacy download routes are retained separately.
 For a UI-only release:
 
 1. Verify the existing `/health`, `/api/info` and source release descriptor. Retain every video/history routing field.
-2. Test the local HTML against the current production video and read-only APIs. Keep the native explorer's HTML in sync.
+2. Test the local HTML against the current production video and read-only APIs. The native explorer serves the same page: `src/cpp/app/explorer_ui/explorer.html` is a symlink to `static/explorer.html`, which plays HLS renditions when `/api/info` names them and the native server's direct MP4 otherwise.
 3. Upload the three static assets to a **fresh** `explorer/vN/site` prefix with `scripts/r2_upload_tree_singlepart.py`. Use a separate upload state file for this prefix.
 4. Verify the new objects, then change only `sitePrefix` and `version` in `src/release.js`.
 5. Deploy the Worker and verify the returned release version, actual video playback, paused block/HUD alignment and a shared pixel query. Retain the prior descriptor for rollback.
@@ -45,13 +45,14 @@ For a UI-only release:
 Deployment for the maintainer's configured installation:
 
 ```sh
+node scripts/check_live_release.mjs --preflight   # origin/master, nothing uncommitted
 cd cloudflare/utxo-video-worker
 CLOUDFLARE_API_TOKEN="$(cat ~/.config/utxo-r2/workers-token)" npx wrangler deploy
 curl -fsS https://utxo-cdn.hat39.com/health
 cd ../.. && node scripts/check_live_release.mjs --wait 120
 ```
 
-Deploy from master after the release change has merged (`git switch master && git pull --ff-only`); a deploy from a branch that lacks another merged release rolls it back. `scripts/check_live_release.mjs` fails unless the checkout is `origin/master` and every hostname of both Workers serves the `version` in its `release.js`. Credentials remain outside Git. The bucket stays private; Worker routing allowlists objects. A deployment does not upload static objects automatically.
+Deploy from master after the release change has merged (`git switch master && git pull --ff-only`); a deploy from a branch that lacks another merged release rolls it back. `scripts/check_live_release.mjs` fails unless the checkout is `origin/master` and every hostname of both Workers serves the `version` in its `release.js`; `--preflight` checks only the checkout, before the deploy, and also fails on uncommitted files under `cloudflare/` or `landscape/web/`, which a deploy would upload. Credentials remain outside Git. The bucket stays private; Worker routing allowlists objects. A deployment does not upload static objects automatically.
 
 ## Video and history updates
 
@@ -83,6 +84,6 @@ curl -fsS 'https://bitcointimelapse.com/api/pixel?block=314000&x=3000&y=1525'
 
 At block 314,000 the example pixel has two unspent outputs, totalling 42,430 sat. One was spent at block 520,664; the other was still unspent in the September 2026 data. Compare counts and sums with the local index when changing data routing.
 
-`/api/ranges` gives inverse coordinate bounds; `/api/date` maps a UTC date into block timestamps; `/api/txid` resolves candidate matches by creation block and amount. Compact lifecycle records do not retain full txid/vout identity, so equal-amount matches can be ambiguous. Query-list truncation is reported explicitly. See the [full API and tradeoffs reference](https://nostitos.github.io/utxo-timelapse/technical.html#api).
+`/api/ranges` gives inverse coordinate bounds; `/api/date` maps a UTC date into block timestamps; `/api/txid` resolves candidate matches by creation block and amount. `/api/tx` returns one transaction with its inputs' creation blocks and its outputs' spends, placed on the film at the requested block. It reads the creation blocks from the change chunks of the landscape dataset named in `../utxo-landscape-worker/src/release.js` when this Worker is deployed, in the same bucket, so keep that dataset until this Worker is deployed again. Compact lifecycle records do not retain full txid/vout identity, so equal-amount matches can be ambiguous. Query-list truncation is reported explicitly. See the [full API and tradeoffs reference](https://nostitos.github.io/utxo-timelapse/technical.html#api).
 
 The high-detail public explorer targets desktop HEVC-capable browsers. A stopped mobile rendition experiment is not a supported playback path. Check actual public playback and seeking; HTTP 200 alone does not prove the film decodes.
