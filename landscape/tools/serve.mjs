@@ -3,6 +3,7 @@
 //
 //   node landscape/tools/serve.mjs --data "/Volumes/4T Data/buv_render/landscape_972052" \
 //     [--owners "/Volumes/4T Data/buv_owners/o974310-20261104"] [--port 12990] [--host 127.0.0.1] \
+//     [--node http://192.168.8.234:3006/api [--core http://192.168.8.234:8332] [--electrum tcp://192.168.8.234:50002]] \
 //     [--web landscape/web] [--log]
 //
 // Serves the web app at / and the dataset directory at /dataset/ with single-range Range
@@ -11,6 +12,14 @@
 // caching for /dataset/ binaries and no-cache for app files and JSON entry points.
 // --owners serves owner data (docs/landscape-owners.md) the same way: /owners/index.json names
 // it, as the online Worker does, and /owners/<id>/ holds owners.json, long.bin and short/NNNN.bin.
+// --types serves type data (docs/landscape-types.md), the same files, at /types/.
+// --node names a Bitcoin node's Mempool API on the local network: transaction lookups
+// (/api/landscape/tx and /txid) are then answered here, by the online Worker's own code asking
+// that node directly, with no Cloudflare in between and none of its limits. The node's own
+// Bitcoin Core (REST) and Electrum server name the spenders and answer large transactions
+// (tools/node-direct.mjs), and mempool.space is never asked; --core and --electrum
+// say where they are when not on the Mempool's host at ports 8332 and 50002 (tcp://; ssl:// for a TLS port). The rest of
+// /api/landscape/ is passed on to bitcoinlandscape.com.
 // (/data/ is an ordinary app path: landscape/web/data/ holds the shared JS modules.)
 import { createServer } from 'node:http';
 import { createReadStream, readFileSync } from 'node:fs';
@@ -55,16 +64,17 @@ export const MIME = Object.freeze({
 const DEFAULT_WEB = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'web');
 export const DATASET_PREFIX = '/dataset';
 export const OWNERS_PREFIX = '/owners';
+export const TYPES_PREFIX = '/types';
 const OWNERS_ID = /^o\d{1,7}-\d{8}$/;
 const OWNERS_FILE = /^(?:owners\.json|long\.bin|short\/\d{4}\.bin)$/;
 
-/** The /owners/index.json of an owner directory; throws unless DIR/owners.json is owner data. */
-function ownersIndex(dir) {
+/** The <prefix>/index.json of an owner or type directory; throws unless DIR/owners.json is owner data. */
+function ownersIndex(dir, prefix) {
   const meta = JSON.parse(readFileSync(join(dir, 'owners.json'), 'utf8'));
   if (meta.format !== 'utxo-landscape-owners-1') throw new Error('owners.json: format ' + JSON.stringify(meta.format) + ' is not utxo-landscape-owners-1');
   if (typeof meta.id !== 'string' || !OWNERS_ID.test(meta.id)) throw new Error('owners.json: id ' + JSON.stringify(meta.id) + ' is not o<tip>-<yyyymmdd>');
   if (!Number.isInteger(meta.tip) || meta.tip < 0) throw new Error('owners.json: tip ' + JSON.stringify(meta.tip) + ' is not a block height');
-  return { id: meta.id, url: OWNERS_PREFIX + '/' + meta.id + '/', tip: meta.tip };
+  return { id: meta.id, url: prefix + '/' + meta.id + '/', tip: meta.tip };
 }
 
 /**
@@ -97,21 +107,98 @@ export function parseRange(header, size) {
 // /api/landscape/ (a cell's history, transaction lookups) is answered by the public site, so a
 // local run needs no native explorer; ?explorer=URL in the page's address still picks one.
 const ONLINE = 'https://bitcoinlandscape.com';
+const LOOKUP_CACHE = 20000; // answers kept in memory
+
+/**
+ * Transaction lookups answered here: the online Worker's code (cloudflare/utxo-video-worker/src/
+ * bitcoin.js) with the node's Mempool API as env.MEMPOOL_API, reached directly, and the dataset
+ * directory standing in for the R2 bucket that holds the change chunks. Returns
+ * async (url) => {status, text} | null (not a lookup).
+ */
+function localLookups(node, dataRoot, core, electrum) {
+  const manifest = JSON.parse(readFileSync(join(dataRoot, 'manifest.json'), 'utf8'));
+  const code = import('../../cloudflare/utxo-video-worker/src/bitcoin.js');
+  const direct = import('./node-direct.mjs').then((m) => m.nodeDirect({ core, electrum, tip: manifest.tip,
+    spendsAt: async (height) => (await code).spendsIn(env, height) }));
+  let chunks = null; // chunks.json, read once
+  const env = {
+    MEMPOOL_API: node,
+    NO_PUBLIC: true, // the node answers everything; mempool.space is not told which transactions are looked at
+    OUTSPENDS: async (txid) => (await direct).outspends(txid),
+    BIG_TX: async (txid) => (await direct).bigTx(txid),
+    HEIGHT_OF: async (hash) => (await direct).heightOf(hash),
+    TX_LOOKUP_LIMIT: '100000', // no plan's subrequest cap here: every input the change log cannot date is looked up
+    VIDEO_BUCKET: { get: async (key) => {
+      chunks ??= JSON.parse(readFileSync(join(dataRoot, 'chunks.json'), 'utf8'));
+      if (key.endsWith('/chunks.json')) return { json: async () => chunks };
+      const chunk = chunks.chunks.find((c) => c.sha256 === key.slice(key.lastIndexOf('/') + 1));
+      if (!chunk || !/^chunks\/\d+\.bin$/.test(chunk.file)) return null;
+      const bytes = readFileSync(join(dataRoot, chunk.file));
+      return { arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) };
+    } },
+  };
+  const cache = new Map();
+  const keep = (key, text) => {
+    cache.set(key, text);
+    if (cache.size > LOOKUP_CACHE) cache.delete(cache.keys().next().value);
+  };
+  const lookup = async (url) => {
+    const { txQuery, txResponse, txidResponse } = await code;
+    if (url.pathname === '/api/landscape/txid') {
+      const key = 'txid:' + url.searchParams.get('height') + ':' + url.searchParams.get('satoshi');
+      if (cache.has(key)) return { status: 200, text: cache.get(key) };
+      const res = await txidResponse(url, manifest.tip, env);
+      const text = await res.text();
+      if (res.ok) keep(key, text);
+      return { status: res.status, text };
+    }
+    // The spender of one output: what a hop forward needs, without the rest of the transaction's spenders.
+    if (url.pathname === '/api/landscape/spender') {
+      const [txid, vout] = [url.searchParams.get('txid') || '', url.searchParams.get('vout') || ''];
+      if (!/^[0-9a-f]{64}$/.test(txid) || !/^\d{1,6}$/.test(vout)) return { status: 400, text: JSON.stringify({ error: 'txid must be 64 lowercase hex characters; vout must be a non-negative integer' }) };
+      const key = 'sp:' + txid + ':' + vout;
+      if (!cache.has(key)) {
+        const s = await (await direct).spender(txid, Number(vout));
+        keep(key, JSON.stringify({ txid, vout: Number(vout), spent: s.spent ? { txid: s.txid, height: s.status.block_height } : null }));
+      }
+      return { status: 200, text: cache.get(key) };
+    }
+    if (url.pathname !== '/api/landscape/tx') return null;
+    const q = txQuery(url);
+    if (q.error) return { status: 400, text: JSON.stringify({ error: q.error }) };
+    const partial = url.searchParams.get('spends') === '0';
+    // A whole answer serves a lookup without the spenders too.
+    const known = cache.get('tx:' + q.txid) ?? (partial ? cache.get('tx0:' + q.txid) : undefined);
+    if (known) return { status: 200, text: known };
+    const res = await txResponse(env, q, { tip: manifest.tip, latest: 'the latest block of this landscape', spends: !partial });
+    const text = await res.text();
+    if (res.ok) keep((partial ? 'tx0:' : 'tx:') + q.txid, text);
+    return { status: res.status, text };
+  };
+  lookup.close = () => direct.then((d) => d.close(), () => {});
+  return lookup;
+}
 
 function within(root, p) {
   return p === root || p.startsWith(root.endsWith(sep) ? root : root + sep);
 }
 
 /**
- * Creates (but does not start) the server. Options: {web, data, owners, log}. Throws when
- * 'owners' is not an owner directory.
+ * Creates (but does not start) the server. Options: {web, data, owners, types, log}. Throws when
+ * 'owners' or 'types' is not an owner directory.
  * @returns {import('node:http').Server}
  */
-export function createLandscapeServer({ web = DEFAULT_WEB, data = null, owners = null, log = false } = {}) {
+export function createLandscapeServer({ web = DEFAULT_WEB, data = null, owners = null, types = null, node = null, core = null, electrum = null, log = false } = {}) {
   const webRoot = resolve(web);
   const dataRoot = data ? resolve(data) : null;
-  const ownersRoot = owners ? resolve(owners) : null;
-  const index = ownersRoot ? ownersIndex(ownersRoot) : null;
+  // Bitcoin Core and the Electrum server are on the Mempool's host unless said otherwise (an Umbrel's ports).
+  const nodeHost = node ? new URL(node).hostname : null;
+  const lookups = node && dataRoot
+    ? localLookups(String(node).replace(/\/+$/, ''), dataRoot, core || 'http://' + nodeHost + ':8332', electrum || 'tcp://' + nodeHost + ':50002') : null;
+  const highlights = [[OWNERS_PREFIX, owners, '--owners'], [TYPES_PREFIX, types, '--types']].map(([prefix, dir, flag]) => {
+    const root = dir ? resolve(dir) : null;
+    return { prefix, flag, root, index: root ? ownersIndex(root, prefix) : null };
+  });
   const realRoots = new Map();
   async function realRoot(root) {
     if (!realRoots.has(root)) realRoots.set(root, await realpath(root).catch(() => root));
@@ -147,9 +234,18 @@ export function createLandscapeServer({ web = DEFAULT_WEB, data = null, owners =
     }
     if (pathname.startsWith('/api/landscape/')) {
       const url = new URL(req.url, 'http://localhost');
+      if (lookups) {
+        try {
+          const own = await lookups(url);
+          if (own) return send(own.status, own.text, { 'Content-Type': MIME['.json'] });
+        } catch (err) {
+          return send(502, JSON.stringify({ error: 'The lookup failed here: ' + (err?.message || err) }), { 'Content-Type': MIME['.json'] });
+        }
+      }
       try {
         const r = await fetch(ONLINE + url.pathname + url.search, { signal: AbortSignal.timeout(30000) });
-        return send(r.status, await r.text(), { 'Content-Type': r.headers.get('content-type') || MIME['.json'] });
+        return send(r.status, await r.text(), { 'Content-Type': r.headers.get('content-type') || MIME['.json'],
+          ...(r.headers.get('retry-after') ? { 'Retry-After': r.headers.get('retry-after') } : {}) });
       } catch {
         return send(502, JSON.stringify({ error: 'bitcoinlandscape.com did not answer' }), { 'Content-Type': MIME['.json'] });
       }
@@ -164,14 +260,17 @@ export function createLandscapeServer({ web = DEFAULT_WEB, data = null, owners =
       root = dataRoot;
       rel = pathname.slice(DATASET_PREFIX.length) || '/';
       isData = true;
-    } else if (pathname === OWNERS_PREFIX || pathname.startsWith(OWNERS_PREFIX + '/')) {
-      if (!index) return send(404, 'no owner directory configured (--owners)');
-      if (pathname === OWNERS_PREFIX + '/index.json') {
+    }
+    const lit = highlights.find((h) => pathname === h.prefix || pathname.startsWith(h.prefix + '/'));
+    if (lit) {
+      const index = lit.index;
+      if (!index) return send(404, 'no directory configured (' + lit.flag + ')');
+      if (pathname === lit.prefix + '/index.json') {
         return send(200, JSON.stringify(index), { 'Content-Type': MIME['.json'], 'Cache-Control': 'no-cache' });
       }
       const name = pathname.slice(index.url.length);
       if (!pathname.startsWith(index.url) || !OWNERS_FILE.test(name)) return send(404, 'not found');
-      root = ownersRoot;
+      root = lit.root;
       rel = '/' + name;
       isData = true;
     }
@@ -247,11 +346,12 @@ export function createLandscapeServer({ web = DEFAULT_WEB, data = null, owners =
     });
   });
   server.keepAliveTimeout = 30000;
+  if (lookups) server.on('close', () => lookups.close());
   return server;
 }
 
 function parseArgs(argv) {
-  const o = { port: 12990, host: '127.0.0.1', data: null, owners: null, web: DEFAULT_WEB, log: false };
+  const o = { port: 12990, host: '127.0.0.1', data: null, owners: null, types: null, node: null, core: null, electrum: null, web: DEFAULT_WEB, log: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     const eq = a.indexOf('=');
@@ -262,16 +362,22 @@ function parseArgs(argv) {
       case '--host': o.host = val(); break;
       case '--data': o.data = val(); break;
       case '--owners': o.owners = val(); break;
+      case '--types': o.types = val(); break;
+      case '--node': o.node = val(); break;
+      case '--core': o.core = val(); break;
+      case '--electrum': o.electrum = val(); break;
       case '--web': o.web = val(); break;
       case '--log': o.log = true; break;
       case '--help': case '-h':
-        console.log('usage: node landscape/tools/serve.mjs --data DIR [--owners DIR] [--port 12990] [--host 127.0.0.1] [--web DIR] [--log]');
+        console.log('usage: node landscape/tools/serve.mjs --data DIR [--owners DIR] [--types DIR] [--node URL [--core URL] [--electrum tcp://HOST:PORT]] [--port 12990] [--host 127.0.0.1] [--web DIR] [--log]');
         process.exit(0);
         break;
       default: throw new Error('unknown argument ' + a);
     }
   }
   if (!Number.isInteger(o.port) || o.port < 0 || o.port > 65535) throw new Error('bad --port');
+  if (o.node && !/^https?:\/\/\S+$/.test(o.node)) throw new Error('--node must be an http(s) URL, such as http://192.168.8.234:3006/api');
+  if (o.node && !o.data) throw new Error('--node needs --data: the change chunks date the inputs');
   return o;
 }
 
@@ -290,13 +396,13 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   try {
     server = createLandscapeServer(opts);
   } catch (err) {
-    console.error('--owners ' + opts.owners + ': ' + err.message);
+    console.error('--owners or --types: ' + err.message);
     process.exit(2);
   }
   server.listen(opts.port, opts.host, () => {
     const addr = server.address();
     console.log('UTXO landscape: http://' + opts.host + ':' + addr.port + '/  web=' + resolve(opts.web) + (opts.data ? '  /dataset/=' + resolve(opts.data) : '  (no --data, /dataset/ is 404)') +
-      (opts.owners ? '  /owners/=' + resolve(opts.owners) : ''));
+      (opts.owners ? '  /owners/=' + resolve(opts.owners) : '') + (opts.types ? '  /types/=' + resolve(opts.types) : '') + (opts.node ? '  transaction lookups=' + opts.node : ''));
   });
   const stop = () => server.close(() => process.exit(0));
   process.on('SIGINT', stop);

@@ -53,6 +53,7 @@ export const GROUPS = Object.freeze([
   Object.freeze({ id: 'camera', label: 'Camera' }),
   Object.freeze({ id: 'display', label: 'Display' }),
   Object.freeze({ id: 'owners', label: 'Owners' }),
+  Object.freeze({ id: 'tx', label: 'Transactions' }),
 ]);
 
 export const TYPES = Object.freeze(['number', 'int', 'bool', 'enum', 'color', 'gradient', 'file']);
@@ -559,12 +560,24 @@ const ENTRIES = [
 
   // Owners: the owner layer (Owners button), which lights the outputs paying known addresses
   // of the chosen exchanges.
-  { id: 'owners.dim', label: 'Dim the rest', type: 'number', min: 0, max: 1, step: 0.01, default: 0.2, preset: false,
-    help: 'While owners are lit, brightness of every cell and column layer no lit owner holds: 0 is black, 1 leaves them unchanged. Only the lit owners\u2019 spends flash.' },
+  // From 0.1: darker, the rest is black shapes that only hide the lit outputs behind them.
+  { id: 'owners.dim', label: 'Dim the rest', type: 'number', min: 0.1, max: 1, step: 0.01, default: 0.2, preset: false,
+    help: 'While owners are lit, brightness of every cell and column layer no lit owner holds: 0.1 is the darkest, 1 leaves them unchanged; Hide the rest removes them. Only the lit owners\u2019 spends flash.' },
   { id: 'owners.only', label: 'Hide the rest', type: 'bool', default: false, preset: false,
     help: 'While owners are lit, show their outputs alone: every other output disappears, and heights, columns and flashes count only the lit owners.' },
-  { id: 'owners.flat', label: 'Flatten the rest', type: 'bool', default: false, preset: false,
-    help: 'While owners are lit, heights and columns count only their outputs: every other cell keeps its colour and lies flat, dimmed by Dim the rest. Has no effect while Hide the rest is on.' },
+  { id: 'owners.flat', label: 'Flatten the rest', type: 'bool', default: true, preset: false,
+    help: 'While owners are lit, heights and columns count only their outputs: every other cell keeps its colour and lies flat, dimmed by Dim the rest, so nothing stands in front of the lit outputs. Off, the rest keeps its height. Has no effect while Hide the rest is on.' },
+
+  // Transactions (ui/tx.js).
+  { id: 'tx.trail', label: 'Transaction trail', type: 'number', min: 0, max: 100000, step: 1, default: 5000, preset: false,
+    help: 'How many earlier transactions stay drawn as a dim trail while you hop or follow a coin; 0 keeps none.' },
+  { id: 'tx.shape', label: 'Transaction shape', type: 'enum', options: ['auto', 'arch', 'hop'],
+    optionLabels: { auto: 'Automatic', arch: 'Arch', hop: 'Hop' }, default: 'auto', preset: false,
+    help: 'Automatic: when most of a transaction\u2019s value stays where it was (within 1,000 blocks and 10 amount rows), the coins there are joined by a small hop among the columns and every coin elsewhere gets its own arc to or from it; a transaction whose value travels is one arch standing above the columns. Arch: the arch for every transaction, which loops back on itself when the value stays in one place. Hop: every coin is treated as staying.' },
+  { id: 'tx.dust', label: 'Hide dust up to (sat)', type: 'number', min: 0, max: 100000000, step: 1, default: 1000, preset: false,
+    help: 'Coins of at most this many sat get no ribbon in a transaction: spam and dust, insignificant amounts that clutter it. 0 draws every coin. The card still lists them, and a transaction with no larger coin is drawn whole.' },
+  { id: 'tx.ribbons', label: 'Ribbons a side', type: 'number', min: 2, max: 20000, step: 1, default: 1000, preset: false,
+    help: 'The most ribbons an open transaction draws for its inputs, and for its outputs. Past it the largest half keep their own cell and the rest merge by coarser cells; every coin stays listed in the card.' },
 ];
 
 function deepFreeze(value) {

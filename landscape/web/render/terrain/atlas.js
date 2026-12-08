@@ -110,6 +110,8 @@ export class TileAtlas {
       this.ownerTexture?.dispose();
       this.ownerData = this.ownerAttribute = this.ownerReadNode = this.ownerWriteNode = this.ownerTexture = null;
       this.pendingOwnerLayers.clear();
+      // An owner upload staged before the plane was freed has nothing left to upload (flush would read null).
+      this._ownerDirty = false;
     }
     if (this.webgpu) this._buildScatter();
     this.layoutVersion++;

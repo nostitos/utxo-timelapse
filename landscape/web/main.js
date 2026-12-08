@@ -215,7 +215,7 @@ export async function startApp(deps = null, { query = new URLSearchParams(locati
       view, canvas, settings: store,
       extent: { minX: 0, maxX: worldX(tip + 1), minZ: 0, maxZ: worldZ(grid.rows) },
       canFly: !touchOnly,
-      onInspect: (x, y) => inspectAt(x, y),
+      onInspect: (x, y) => clickAt(x, y),
       onNotice: notice,
       onPad: (action) => {
         if (action === 'craft') cycleCraft();
@@ -346,7 +346,7 @@ export async function startApp(deps = null, { query = new URLSearchParams(locati
         selectionChanged();
         txView.showCard();
       },
-      onTrace: (created, sat) => txView.trace(created, sat),
+      onTrace: (created, sat, spent) => txView.trace(created, sat, spent),
       onShare: () => openShare('cell'),
       camera: view.camera, canvas, heightAt: (x, z) => view.heightAt(x, z),
       owners: () => ownerInfo(),
@@ -361,11 +361,18 @@ export async function startApp(deps = null, { query = new URLSearchParams(locati
         if (controls.mode !== 'map') controls.setMode('map');
         return controls.flyTo(pose);
       },
+      cameraFollows: () => follow.active, trailMax: () => store.get('tx.trail'), ribbonMax: () => store.get('tx.ribbons'), dustMax: () => store.get('tx.dust'), txShape: () => store.get('tx.shape'),
+      // A placeholder's top: the cell's height with these coins (sat each) back in it, in the height measure.
+      ghostTop: (x, z, sats) => {
+        const measure = store.get('amp.measure');
+        const extra = measure === 'count' ? sats.length : sats.reduce((s, v) => s + (measure === 'value' ? v / 1e8 : Math.max(1, v / 5e8)), 0);
+        return view.heightWith(x, z, extra);
+      },
       lightGround: () => groundLight(), inspectorOpen: () => inspector.isOpen, closeInspector: () => inspector.close(),
       onChange: () => selectionChanged(), onShare: () => openShare('tx'), onRender: () => view.invalidate?.(),
       signature: () => (view.terrain?.drawSignature ? view.terrain.drawSignature() : ''), notice,
       owners: {
-        available: () => !!owners.manifest, lit: () => owners.visible.length > 0, tip: () => owners.manifest.tip,
+        available: () => !!owners.manifest, lit: () => owners.visible.length > 0, tip: () => owners.manifest.tip, kind: () => owners.kind,
         entities: () => owners.display, bytes: () => owners.manifest.files.long.bytes,
         lookup: (points) => replay.ownersOf({ url: owners.url, manifest: owners.manifest, points }),
         light: (id) => setOwnersVisible([...owners.visible, id]),
@@ -387,7 +394,9 @@ export async function startApp(deps = null, { query = new URLSearchParams(locati
     // until it has, the Owners button stays hidden and a link's own= waits for it.
     // The many small owners (ownerGroup) are lit only together, as Other exchanges in one colour:
     // display gives them its colour, slots their first member's code, and links name them once.
-    const owners = { url: null, manifest: null, visible: [], pending: null, group: [], display: null, slots: null };
+    // Type data (/types/index.json, docs/landscape-types.md) is a second dataset of the same form.
+    // One of the two is lit at a time: sets holds both, and the fields beside it are the lit one's.
+    const owners = { url: null, manifest: null, visible: [], pending: null, group: [], display: null, slots: null, kind: 'owners', sets: [], loading: 2 };
     const ownerIndex = (id) => (owners.manifest ? owners.manifest.entities.findIndex((e) => e.id === id) : -1);
     const groupIds = () => owners.group.map((i) => owners.manifest.entities[i].id);
     /** Entity ids to light for these ids: Other exchanges or any of its members stands for all of them. */
@@ -412,19 +421,26 @@ export async function startApp(deps = null, { query = new URLSearchParams(locati
     }
     function ownersState() {
       const meta = replay.meta && replay.meta.owners;
-      return { manifest: owners.manifest, group: owners.group, visible: new Set(owners.visible), meta: meta && !meta.error ? meta : null, block: replay.block,
+      return { manifest: owners.manifest, group: owners.group, sets: owners.sets, visible: new Set(owners.visible), meta: meta && !meta.error ? meta : null, block: replay.block,
         loading: owners.visible.length > 0 && !(meta && meta.active !== undefined) };
     }
     // The worker's owner layer: the lit entities and whether the rest is hidden (owners.only) or flat (owners.flat).
     const sendOwners = () => replay.setOwners({ url: owners.url, manifest: owners.manifest, visible: owners.visible.map(ownerIndex),
       slots: owners.slots, only: owners.visible.length > 0 && !!store.get('owners.only'),
       flat: owners.visible.length > 0 && !!store.get('owners.flat') });
-    /** Lights exactly these owners (entity ids; unknown ones are ignored). */
+    /** Lights exactly these owners or types (entity ids; unknown ones are ignored). The first known id picks the dataset. */
     function setOwnersVisible(ids) {
-      if (!owners.manifest) {
-        owners.pending = ownerIds(ids);
+      const wanted = ownerIds(ids);
+      const set = owners.sets.find((s) => wanted.some((id) => (id === OTHER_OWNERS.id ? s.group.length > 0 : s.manifest.entities.some((e) => e.id === id))));
+      if (!set && owners.loading && (wanted.length || !owners.manifest)) {
+        owners.pending = wanted;
         return;
       }
+      if (set && set.manifest !== owners.manifest) {
+        owners.visible = [];
+        Object.assign(owners, set);
+      }
+      if (!owners.manifest) return;
       const list = expandOwnerIds(ids);
       if (list.join(',') === owners.visible.join(',')) return;
       owners.visible = list;
@@ -432,7 +448,8 @@ export async function startApp(deps = null, { query = new URLSearchParams(locati
       sendOwners();
       view.setOwners(indices.length ? owners.display.map((e) => e.color) : null);
       const grouped = indices.filter((i) => owners.group.includes(i));
-      legend.setOwners([...indices.filter((i) => !grouped.includes(i)).map((i) => owners.manifest.entities[i]), ...(grouped.length ? [OTHER_OWNERS] : [])]);
+      legend.setOwners([...indices.filter((i) => !grouped.includes(i)).map((i) => owners.manifest.entities[i]), ...(grouped.length ? [OTHER_OWNERS] : [])],
+        owners.kind === 'types' ? 'Types' : 'Owners');
       if (timeline) timeline.setOwners(indices.length > 0);
       ownersMenu.update(ownersState());
       selectionChanged();
@@ -442,7 +459,8 @@ export async function startApp(deps = null, { query = new URLSearchParams(locati
       store,
       onToggle: (id, on) => {
         const ids = expandOwnerIds([id]);
-        setOwnersVisible(on ? [...owners.visible, ...ids] : owners.visible.filter((x) => !ids.includes(x)));
+        if (on && !ids.length) setOwnersVisible([id]); // the other dataset: it replaces what is lit
+        else setOwnersVisible(on ? [...owners.visible, ...ids] : owners.visible.filter((x) => !ids.includes(x)));
       },
     });
     function toggleOwnersMenu() {
@@ -530,21 +548,29 @@ export async function startApp(deps = null, { query = new URLSearchParams(locati
     });
     timeline.setSound(sound.on);
     sound.onChange((on) => timeline.setSound(on));
-    ownersUrl(location.href).then(async (url) => {
+    const loadOwnerSet = (kind, root) => ownersUrl(location.href, undefined, root).then(async (url) => {
       if (!url) return;
       const r = await fetch(new URL('owners.json', url).href, { cache: 'no-cache' });
       if (!r.ok) throw new Error('owners.json: HTTP ' + r.status);
-      owners.manifest = checkOwnerManifest(await r.json());
-      owners.url = url;
-      owners.group = ownerGroup(owners.manifest.entities);
-      owners.display = owners.manifest.entities.map((e, i) => (owners.group.includes(i) ? { ...e, color: OTHER_OWNERS.color } : e));
-      owners.slots = owners.group.length ? owners.manifest.entities.map((e, i) => (owners.group.includes(i) ? owners.group[0] : i)) : null;
+      const manifest = checkOwnerManifest(await r.json());
+      const group = kind === 'owners' ? ownerGroup(manifest.entities) : [];
+      const set = { kind, url, manifest, group,
+        display: manifest.entities.map((e, i) => (group.includes(i) ? { ...e, color: OTHER_OWNERS.color } : e)),
+        slots: group.length ? manifest.entities.map((e, i) => (group.includes(i) ? group[0] : i)) : null };
+      owners.sets.push(set);
+      owners.sets.sort((a, b) => (a.kind < b.kind ? -1 : 1)); // Owners, then Types
+      if (!owners.manifest || (kind === 'owners' && !owners.visible.length)) Object.assign(owners, set);
       timeline.setOwnersAvailable(true);
       help.setOwners(true);
+      ownersMenu.update(ownersState());
+    }).catch((err) => console.warn(kind + ' data unavailable:', err && err.message ? err.message : err)).finally(() => {
+      owners.loading--;
       const pending = owners.pending;
       owners.pending = null;
       if (pending && pending.length) setOwnersVisible(pending);
-    }).catch((err) => console.warn('owner data unavailable:', err && err.message ? err.message : err));
+    });
+    loadOwnerSet('owners', '/owners/');
+    loadOwnerSet('types', '/types/');
 
     /** Turn Follow tip on or off; on, the camera stays put and moves on with the tip from here. */
     function setFollow(on, { quiet = false } = {}) {
@@ -620,7 +646,7 @@ export async function startApp(deps = null, { query = new URLSearchParams(locati
       txView.refresh();
       if (ids.has('amp.heatHalfLife')) replay.setHeatHalfLife(store.get('amp.heatHalfLife'));
       if ((ids.has('owners.only') || ids.has('owners.flat')) && owners.visible.length) sendOwners();
-      if (ids.has('owners.only') || ids.has('owners.flat') || ids.has('owners.dim')) ownersMenu.update(ownersState());
+      if (ids.has('owners.only') || ids.has('owners.flat') || ids.has('owners.dim') || ids.has('geo.columnWidth')) ownersMenu.update(ownersState());
       if (ids.has('geo.tileBudget')) replay.setMaxResidentTiles(store.get('geo.tileBudget'));
       if (ids.has('display.hud')) dismissed.delete('hud');
       if (ids.has('display.legend')) dismissed.delete('legend');
@@ -783,6 +809,11 @@ export async function startApp(deps = null, { query = new URLSearchParams(locati
       return opened;
     }
 
+    // A click or the I key on a transaction's ribbon hops along its coin; anywhere else opens the cell.
+    function clickAt(x, y) {
+      return txView.clickAt(x, y) ? null : inspectAt(x, y);
+    }
+
     // On phones the inspector is a sheet over the bottom (portrait) or the right (landscape) of
     // the view. When it covers the tapped cell, slide the view so the cell shows beside it.
     function keepClearOfSheet(hit, x, y) {
@@ -830,7 +861,7 @@ export async function startApp(deps = null, { query = new URLSearchParams(locati
         if (my !== hashRestoreId) return;
         // A transaction link shows the linked block (its own by default) and, without a camera, frames it.
         const txBlock = 'linkBlock' in h ? h.linkBlock : h.block;
-        if (h.tx) await txView.open(h.tx, { block: Number.isInteger(txBlock) ? clamp(txBlock, 0, tip) : null, frame: !h.cam });
+        if (h.tx) await txView.open(h.tx, { block: Number.isInteger(txBlock) ? clamp(txBlock, 0, tip) : null, own: true, frame: !h.cam });
         if (my !== hashRestoreId) return;
         if (h.play && !h.cell) playback.play();
       } finally {
@@ -877,7 +908,7 @@ export async function startApp(deps = null, { query = new URLSearchParams(locati
 
     // ---- keyboard -------------------------------------------------------------------
     const keyTargets = { playback, controls, planeHud, follow, help, share, inspector, tx: txView, funMenu, placesMenu, ownersMenu, touchOnly,
-      notice, inspectAt, cycleCraft, startRun, setFollow, toggleSound, togglePanel, panelOpen, toggleOwnersMenu };
+      notice, inspectAt: clickAt, cycleCraft, startRun, setFollow, toggleSound, togglePanel, panelOpen, toggleOwnersMenu };
     window.addEventListener('keydown', (e) => handleKey(e, keyTargets));
     // Browsers may keep the sound suspended until a gesture; any key press or click retries.
     window.addEventListener('keydown', () => sound.unlock(), true);
@@ -918,6 +949,7 @@ export async function startApp(deps = null, { query = new URLSearchParams(locati
       owners: {
         get manifest() { return owners.manifest; },
         get visible() { return owners.visible.slice(); },
+        get sets() { return owners.sets; },
         set: (ids) => setOwnersVisible(ids),
       },
       seek: (b) => playback.seek(b),

@@ -52,6 +52,10 @@ export function ownersIds() {
   return [...(RELEASE.owners ? [RELEASE.owners.id] : []), ...RELEASE.retainedOwnersIds];
 }
 
+export function typesIds() {
+  return [...(RELEASE.types ? [RELEASE.types.id] : []), ...RELEASE.retainedTypesIds];
+}
+
 /** mapHash: the CSP hash of the page's inline import map (index.html's by default). */
 export function contentSecurityPolicy(mapHash = RELEASE.importMapHash) {
   return [
@@ -442,7 +446,7 @@ export async function handle(request, env, ctx) {
   }
   if (path === '/health') return respond('ok\n', 200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
   if (path === '/robots.txt') {
-    return respond('User-agent: *\nAllow: /\nDisallow: /dataset/\nDisallow: /owners/\nDisallow: /api/\n', 200,
+    return respond('User-agent: *\nAllow: /\nDisallow: /dataset/\nDisallow: /owners/\nDisallow: /types/\nDisallow: /api/\n', 200,
       { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'public, max-age=86400' });
   }
   if (path === '/dataset/index.json') return json(datasetIndex(await loadData(env)));
@@ -452,14 +456,16 @@ export async function handle(request, env, ctx) {
     const key = await datasetKey(env, m[1], m[2]);
     return key ? serveFile(request, env, ctx, key, m[2]) : notFound();
   }
-  if (path === '/owners/index.json') {
-    const owners = RELEASE.owners;
-    return owners ? json({ id: owners.id, url: '/owners/' + owners.id + '/', tip: owners.tip }) : notFound();
-  }
-  if (path.startsWith('/owners/')) {
-    const m = /^\/owners\/([^/]+)\/(.+)$/.exec(path);
-    if (!m || !OWNERS_ID.test(m[1]) || !ownersIds().includes(m[1]) || !OWNERS_FILE.test(m[2])) return notFound();
-    return serveFile(request, env, ctx, 'landscape/owners/' + m[1] + '/' + m[2], m[2]);
+  // Owner data and type data are the same files under two names.
+  for (const [name, current, ids] of [['owners', RELEASE.owners, ownersIds()], ['types', RELEASE.types, typesIds()]]) {
+    if (path === '/' + name + '/index.json') {
+      return current ? json({ id: current.id, url: '/' + name + '/' + current.id + '/', tip: current.tip }) : notFound();
+    }
+    if (path.startsWith('/' + name + '/')) {
+      const m = /^\/[a-z]+\/([^/]+)\/(.+)$/.exec(path);
+      if (!m || !OWNERS_ID.test(m[1]) || !ids.includes(m[1]) || !OWNERS_FILE.test(m[2])) return notFound();
+      return serveFile(request, env, ctx, 'landscape/' + name + '/' + m[1] + '/' + m[2], m[2]);
+    }
   }
   if (path === '/api/landscape/cell') {
     if (request.method !== 'GET') return json({ error: 'method not allowed' }, 405);

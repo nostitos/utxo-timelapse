@@ -465,7 +465,18 @@ test('row walk in apply equals binary-search rows on real blocks', { skip: !HAVE
 test('unrolled and generic appliers agree on cells, heat, dirty lists and totals', () => {
   const blocks = syntheticChain({ numBlocks: 40000, seed: 17, maxCreate: 7 });
   const grid = gridFromManifest({ numBlocks: 966828 });
-  const recs = blocks.map((b) => encodeBlock(b.height + 900000, b.changes.map(([s, h]) => [s, h + 900000])));
+  // The unrolled applier adds a run of changes of one cell as one sum, which is exact for
+  // integers below 2^53 as on a real chain: a 4,096th of the synthetic amounts keeps them there.
+  const real = (s) => Math.trunc(s / 4096) || Math.sign(s);
+  const recs = blocks.map((b) => encodeBlock(b.height + 900000, b.changes.map(([s, h]) => [real(s), h + 900000])));
+  // Dense blocks: runs ended by a new row, column or weight class, in the top row too, then
+  // spent with heat, spent under the owner filter, and undone.
+  const made = [1e5, 1e5, 1e5, 1e5 + 1, 5e8, 5e8, 5e8 + 1, 5e8 + 1, ROWS_JS[0], ROWS_JS[0] + 7];
+  const at = (h) => made.map((a) => [a, h]);
+  const spent = (h) => made.map((a) => [-a, h]);
+  recs.push(encodeBlock(940000, [...at(940000), ...at(940000)]), encodeBlock(940040, at(940040)),
+    encodeBlock(940041, [...spent(940000), ...spent(940040)]), encodeBlock(940042, spent(940000)), encodeBlock(940043, at(940043)));
+  const owned = () => new Map([[1e5, [940000, 940000]], [5e8 + 1, [940000]], [ROWS_JS[0], [940000]]]); // lit spends of block 940042
   const fast = makeApplier(grid, ROWS_JS);
   const slow = makeGenericApplier(grid, ROWS_JS);
   assert.notEqual(fast.toString(), slow.toString(), 'standard grid uses the unrolled applier');
@@ -484,9 +495,9 @@ test('unrolled and generic appliers agree on cells, heat, dirty lists and totals
   for (let k = 0; k < recs.length; k++) {
     decodeBlock(recs[k], 0, dec);
     const sign = k % 5 === 4 ? -1 : 1;
-    const heat = sign > 0 ? A.heatFor(900000 + k) : null;
-    const na = fast(dec, sign, A.slotOf, heat, A.totals);
-    const nb = slow(dec, sign, B.slotOf, heat ? B.heatFor(900000 + k) : null, B.totals);
+    const heat = (st) => (sign > 0 ? { ...st.heatFor(dec.height), owners: dec.height === 940042 ? owned() : null } : null);
+    const na = fast(dec, sign, A.slotOf, heat(A), A.totals);
+    const nb = slow(dec, sign, B.slotOf, heat(B), B.totals);
     assert.equal(na, nb);
     changes += na;
     if (k % 997 === 0) {

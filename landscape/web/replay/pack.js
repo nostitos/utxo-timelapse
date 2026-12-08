@@ -71,8 +71,7 @@ export function resolveCell(slotOf, slot, sx, sy, hm, cm, out, o, counts = null,
   let h = c;         // height value and count
   let ho = co;
   if (owners !== null) {
-    OWN4.fill(0);
-    owners.values(src.level, src.col0 + lx, src.row0 + ly, OWN4);
+    if (!owners.values(src.level, src.col0 + lx, src.row0 + ly, OWN4)) OWN4[0] = OWN4[1] = OWN4[2] = OWN4[3] = 0;
     h = OWN4;
     ho = 0;
     if (!flat) {

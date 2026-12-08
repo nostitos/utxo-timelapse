@@ -34,6 +34,7 @@ const REQUIRED = {
   display: ['scale', 'autoScale', 'targetFps', 'scaleMin', 'scaleMax', 'aa', 'ssaa', 'overlay', 'labels',
     'grid', 'legend', 'minimap', 'hud'],
   owners: ['dim', 'flat', 'only'],
+  tx: ['dust', 'ribbons', 'shape', 'trail'],
 };
 const REQUIRED_IDS = Object.entries(REQUIRED).flatMap(([group, names]) => names.map((n) => group + '.' + n));
 
@@ -45,7 +46,7 @@ function specRequiredIds() {
   const end = spec.indexOf('Look intent', start);
   assert.ok(start > 0 && end > start, 'SPEC.md section 7 required-id block not found');
   const ids = [];
-  for (const m of spec.slice(start, end).matchAll(/\x60((?:color|amp|geo|light|fx|camera|display|owners)\.[A-Za-z0-9]+)\x60/g)) {
+  for (const m of spec.slice(start, end).matchAll(/\x60((?:color|amp|geo|light|fx|camera|display|owners|tx)\.[A-Za-z0-9]+)\x60/g)) {
     ids.push(m[1]);
   }
   return ids;
@@ -62,7 +63,7 @@ test('schema ids: exactly the SPEC section 7 required ids, unique, grouped by pr
     assert.ok(groupIds.includes(e.group), e.id + ' group');
     assert.equal(SCHEMA_BY_ID.get(e.id), e);
   }
-  assert.equal(SCHEMA.length, 152);
+  assert.equal(SCHEMA.length, 156);
 });
 
 test('quality tiers below High keep the whale rows out of the shadow maps; Performance keeps 64 tiles', () => {
@@ -143,7 +144,7 @@ test('schema flags: compute-dependent entries need WebGPU; preferences stay out 
   assert.deepEqual(preferences, ['camera.collision', 'camera.damping', 'camera.flySpeed', 'camera.fov',
     'camera.invertY', 'camera.sensitivity', 'color.lut', 'display.autoScale', 'display.hud', 'display.labels',
     'display.legend', 'display.minimap', 'display.overlay', 'display.scaleMax', 'display.scaleMin',
-    'display.targetFps', 'geo.wireframe', 'owners.dim', 'owners.flat', 'owners.only']);
+    'display.targetFps', 'geo.wireframe', 'owners.dim', 'owners.flat', 'owners.only', 'tx.dust', 'tx.ribbons', 'tx.shape', 'tx.trail']);
   const notInUrl = SCHEMA.filter((e) => !e.url).map((e) => e.id).sort();
   assert.deepEqual(notInUrl, ['camera.collision', 'camera.damping', 'camera.flySpeed', 'camera.invertY',
     'camera.sensitivity', 'color.lut', 'display.hud', 'display.legend', 'display.minimap', 'display.overlay']);

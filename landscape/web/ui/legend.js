@@ -75,6 +75,7 @@ export function createLegend({ container, settings, onDismiss = null, onEditHeig
   };
   let pending = false;
   let owners = null; // [{name, color}] of the owners the owner layer lights, or null
+  let ownersTitle = 'Owners';
   // One button, moved into each re-rendered header.
   const close = onDismiss ? dismissButton('the legend', onDismiss) : null;
 
@@ -93,10 +94,10 @@ export function createLegend({ container, settings, onDismiss = null, onEditHeig
     const halfLife = get('amp.heatHalfLife', 144);
     const swatch = (color) => '<i class="lg-swatch" style="background:' + escapeHtml(color) + '"></i>';
     const ownerRow = owners && owners.length
-      ? '<div class="lg-row lg-owners"><span class="eyebrow">Owners</span><span>' +
+      ? '<div class="lg-row lg-owners"><span class="eyebrow">' + ownersTitle + '</span><span>' +
         owners.map((o) => swatch(o.color) + escapeHtml(o.name)).join(' \u00b7 ') +
         (get('owners.only', false) ? ' \u00b7 the rest hidden'
-          : (get('owners.flat', false) ? ' \u00b7 the rest flat at ' : ' \u00b7 the rest at ') + Math.round(get('owners.dim', 0.2) * 100) + '%') +
+          : (get('owners.flat', true) ? ' \u00b7 the rest flat at ' : ' \u00b7 the rest at ') + Math.round(get('owners.dim', 0.2) * 100) + '%') +
         ' \u00b7 only their spends flash</span></div>'
       : '';
 
@@ -143,9 +144,10 @@ export function createLegend({ container, settings, onDismiss = null, onEditHeig
   return {
     element: container,
     render,
-    /** Owners lit by the owner layer ([{name, color}]), or null when it is off. */
-    setOwners(list) {
+    /** Owners lit by the owner layer ([{name, color}]), or null when it is off; title names the row. */
+    setOwners(list, title = 'Owners') {
       owners = list && list.length ? list : null;
+      ownersTitle = title;
       schedule();
     },
     dispose() {

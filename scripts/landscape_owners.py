@@ -841,7 +841,7 @@ def write_dataset(rows, extract_info: dict, tip: int, tip_hash: str, ident: str,
             tip=tip, tipHash=tip_hash, shortLife=SHORT_LIFE, entities=summary, files=files,
             source=dict(fulcrumTip=extract_info["fulcrumTip"],
                         labels=dict(file=extract_info["labels"]["file"], sha256=extract_info["labels"]["sha256"]),
-                        method=METHOD)))
+                        method=extract_info.get("method", METHOD))))  # landscape_types.py states its own
         if out.exists():
             out.rmdir()
         staging.rename(out)

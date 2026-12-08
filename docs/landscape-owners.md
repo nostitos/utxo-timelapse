@@ -1,8 +1,8 @@
 # Landscape owner data
 
 The 3D landscape's **Owners** view lights the outputs that pay an exchange's known
-addresses at the current block and dims everything else, lays it flat under the lit exchanges'
-hills with Flatten the rest, or hides it with Hide the rest; only the lit exchanges' spends
+addresses at the current block and dims everything else, laid flat under the lit exchanges'
+hills (Flatten the rest, on by default) or left at its own height, or hides it with Hide the rest; only the lit exchanges' spends
 flash. It follows each output from the
 block that created it to the block that spent it, so the highlight stays exact while you
 step or play through history. The data is built offline by `scripts/landscape_owners.py`

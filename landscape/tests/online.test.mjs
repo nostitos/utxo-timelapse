@@ -79,6 +79,10 @@ test('owner data URL: /owners/index.json names it; anything else hides the Owner
   ];
   for (const [i, fetchImpl] of answers.entries()) assert.equal(await ownersUrl(href, fetchImpl), null, 'answer ' + i);
   assert.equal(await ownersUrl(undefined, index), null, 'no page URL (outside a browser)');
+  // Type data is named the same way under /types/, and an owners URL is not a types URL.
+  const types = async (url) => ({ ok: true, json: async () => ({ url: (url.endsWith('/types/index.json') ? '/types/' : '/owners/') + 'o974310-20261102/' }) });
+  assert.equal(await ownersUrl(href, types, '/types/'), 'https://bitcoinlandscape.com/types/o974310-20261102/');
+  assert.equal(await ownersUrl(href, index, '/types/'), null);
 });
 
 test('startup: adaptive first visits online, High locally and for returning visitors', () => {
