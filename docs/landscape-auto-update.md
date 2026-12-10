@@ -6,7 +6,7 @@ The node keeps https://bitcoinlandscape.com/ current by itself, twice a week, an
 2. **build**: `landscape_build -base=` starts from the published dataset's tip snapshot and writes only the files that changed: the rewritten last chunk, the new chunks, the new scheduled snapshots and the new tip snapshot, plus the metadata. Chunk boundaries and the snapshot schedule depend only on the BLK's offsets, and a snapshot's bytes only on its block, so the result equals a full build to the same tip. It assigns amounts to rows with the published `rows.bin`: the film's floating-point row math rounds differently with GCC on the node than with Apple Clang on the Mac, which the first node run caught. First it rehashes, from the node's BLK, every chunk the new dataset shares with the published one.
 3. **check**: `landscape_verify_delta` checks that the published files are unchanged and that every new file has its SHA-256. It replays the new chunks from the published tip snapshot to every new snapshot and block time, then undoes them back to the published tip. The driver then compares the tip hash with Bitcoin Core's and the growth of the coin total with the block subsidy.
 4. **publish**: [`landscape_r2_publish.py`](../scripts/landscape_r2_publish.py) uploads only the files R2 lacks, then checks that every file the dataset names is under `landscape/blobs/`, and uploads the manifest last. The metadata in R2 must equal the local files (size and MD5).
-5. **release**: names the dataset in the R2 object `landscape/current.json`, which the landscape Worker reads within a minute, and waits until all four hostnames name it and serve its manifest.
+5. **release**: names the dataset in the R2 object `landscape/current.json`, which the landscape Worker reads within a minute, and waits until all four hostnames name it and serve its manifest. A Worker instance asked for a dataset it does not list re-reads the pointer at once, and the driver retries the manifest for 90 s: on December 10 an instance still holding the previous pointer answered 404 eleven seconds after the release, and the run stopped although the release was live.
 
 Nothing runs on the Mac, and nothing is deployed. The 2D explorer's video and history, the owner data (`o974481-20261104`) and the coinjoin types are not part of it. The cell inspector keeps showing lifecycle details through block 974,310, where the history ends, and the Owners view keeps lighting outputs as they stood at block 974,481.
 
@@ -27,7 +27,7 @@ A failed gate stops the run before the pointer moves, and the site keeps serving
 | `landscape_verify_delta` | its log lacks `RESULT: PASS` |
 | `tip hash`, `tip totals` | the dataset's tip hash differs from Bitcoin Core's, or the coins did not grow by exactly the subsidy |
 | `r2_publish_body`, `r2_publish_manifest`, `r2 check` | an upload fails, a listed file is missing from R2, or the metadata in R2 differs |
-| `live` | a hostname does not name the dataset after 5 minutes, or its manifest online differs |
+| `live` | a hostname does not name the dataset after 5 minutes, its manifest does not load within 90 s, or the manifest online differs |
 
 A failed run stays in `state.json` and the next run resumes it at the stage that failed. Each run's stages, results and logs are in `runs/<yyyymmdd-hhmmss>/`, and every release or failure adds one line to `reports.jsonl`. The heartbeat in the Codex chat that set this up reads that file over SSH: it posts one line for a release and the failing gate for a failure.
 

@@ -882,6 +882,53 @@ await check('pointer in the Worker: a transaction past release.js\'s tip is date
   }
 });
 
+await check('pointer loader: refresh re-reads a cached pointer, at most every 5 s', async () => {
+  let clock = 0;
+  let reads = 0;
+  let stored = pointer(1);
+  const e = { VIDEO_BUCKET: { async get() { reads++; return { json: async () => stored }; } } };
+  const load = dataLoader(RELEASE, { now: () => clock });
+  assert.equal((await load(e)).dataset.id, NEXT);
+  stored = pointer(2, 'd' + (NEXT_TIP + 7) + '-20261210', NEXT_TIP + 7, [NEXT]);
+  clock = 4999;
+  assert.equal((await load(e, { refresh: true })).dataset.id, NEXT, 'no re-read within 5 s of the last');
+  assert.equal((await load(e)).dataset.id, NEXT, 'a plain load keeps the cache');
+  clock = 5000;
+  assert.equal((await load(e, { refresh: true })).dataset.id, 'd' + (NEXT_TIP + 7) + '-20261210', 'refresh re-reads within the minute');
+  assert.equal(reads, 2);
+});
+
+await check('pointer in the Worker: an instance holding the previous pointer serves a newly named dataset at once', async () => {
+  // December 10: one instance's index named the new dataset while another, which had read the pointer
+  // seconds before the release, answered 404 for its manifest.
+  const LATER = 'd' + (NEXT_TIP + 100) + '-20261210';
+  objects.set('landscape/' + LATER + '/manifest.json', enc.encode(MANIFEST));
+  objects.set(POINTER_KEY, enc.encode(JSON.stringify(pointer(9))));
+  const realNow = Date.now;
+  let t = realNow();
+  Date.now = () => t;
+  try {
+    const w = await workerWith(RELEASE.owners, RELEASE.retainedOwnersIds);
+    assert.equal((await (await req('/dataset/index.json', {}, w)).json()).current.id, NEXT);
+    objects.set(POINTER_KEY, enc.encode(JSON.stringify(pointer(10, LATER, NEXT_TIP + 100, [NEXT, ID]))));
+    t += 6000; // well within the minute the pointer is cached
+    assert.equal((await req('/dataset/' + LATER + '/manifest.json', {}, w)).status, 200, 'the new dataset, before the cache expires');
+    assert.equal((await (await req('/dataset/index.json', {}, w)).json()).current.id, LATER, 'and its index names it');
+    assert.equal((await req('/dataset/' + NEXT + '/manifest.json', {}, w)).status, 200, 'the previous one stays servable');
+    const before = r2.gets;
+    t += 1000;
+    assert.equal((await req('/dataset/d1-20261210/manifest.json', {}, w)).status, 404);
+    assert.equal(r2.gets, before, 'an unknown id within 5 s of a read reads nothing');
+    t += 5000;
+    assert.equal((await req('/dataset/d1-20261210/manifest.json', {}, w)).status, 404);
+    assert.equal(r2.gets, before + 1, 'after 5 s, one pointer read');
+  } finally {
+    Date.now = realNow;
+    objects.delete(POINTER_KEY);
+    objects.delete('landscape/' + LATER + '/manifest.json');
+  }
+});
+
 await check('type data: null in the release is 404; published, it is served from landscape/types/', async () => {
   const t = RELEASE.types;
   assert.ok(t === null || (Object.isFrozen(t) && OWNERS_ID.test(t.id) && Number.isInteger(t.tip) && t.tip <= RELEASE.dataset.tip), 'RELEASE.types');
