@@ -11,6 +11,9 @@ const FORMAT = 'utxo-landscape-current-1';
 const DATASET_ID = /^d\d{1,7}-\d{8}$/;
 const TTL_MS = 60000;
 const ERROR_TTL_MS = 5000;
+// A request for a dataset this instance does not list re-reads the pointer at once, at most this often:
+// another instance may already have served the index that names it.
+const REFRESH_MS = 5000;
 
 /** p unchanged when it is a usable pointer; throws otherwise. */
 export function validatePointer(p) {
@@ -37,13 +40,18 @@ export function dataRelease(release, pointer = null) {
   });
 }
 
-/** load(env) -> the current dataRelease, from env.VIDEO_BUCKET. */
+/**
+ * load(env) -> the current dataRelease, from env.VIDEO_BUCKET. load(env, {refresh: true}) re-reads a
+ * cached pointer when the last read started at least 5 s ago.
+ */
 export function dataLoader(release, { now = () => Date.now() } = {}) {
   const baked = dataRelease(release);
   let good = null;
   let expires = 0;
+  let lastRead = -Infinity;
   let inflight = null;
   async function read(env) {
+    lastRead = now();
     try {
       const object = await env.VIDEO_BUCKET.get(POINTER_KEY);
       good = object ? dataRelease(release, validatePointer(await object.json())) : baked;
@@ -54,8 +62,8 @@ export function dataLoader(release, { now = () => Date.now() } = {}) {
     }
     return good || baked;
   }
-  return function load(env) {
-    if (now() < expires) return Promise.resolve(good || baked);
+  return function load(env, { refresh = false } = {}) {
+    if (now() < expires && !(refresh && now() - lastRead >= REFRESH_MS)) return Promise.resolve(good || baked);
     inflight ??= read(env).finally(() => { inflight = null; });
     return inflight;
   };

@@ -30,6 +30,7 @@ import struct
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -288,7 +289,15 @@ def live_check(cfg, dataset_id, manifest_bytes):
         if waiting:
             time.sleep(10)
     require(not waiting, 'live', f'after {cfg["liveWaitSeconds"]} s these hosts do not name {dataset_id}: {", ".join(waiting)}')
-    online = fetch(cfg['liveHosts'][0] + f'/dataset/{dataset_id}/manifest.json')
+    # Workers that still hold the previous pointer can answer 404 for up to a minute (src/data.js): retry.
+    deadline = max(deadline, time.monotonic() + 90)
+    while True:
+        try:
+            online = fetch(cfg['liveHosts'][0] + f'/dataset/{dataset_id}/manifest.json')
+            break
+        except (urllib.error.URLError, OSError) as e:
+            require(time.monotonic() < deadline, 'live', f'{dataset_id}/manifest.json does not load: {e}')
+            time.sleep(10)
     require(hashlib.sha256(online).digest() == hashlib.sha256(manifest_bytes).digest(), 'live', 'the manifest online differs from the local one')
 
 

@@ -6,6 +6,7 @@ import os
 import sys
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
@@ -140,6 +141,42 @@ class RollbackTest(unittest.TestCase):
             self.assertEqual(node.cmd_rollback(None), 1)
         self.assertEqual(self.r2.current()['id'], self.NEW['id'])
         self.assertEqual(node.read_json(node.WORK / 'state.json'), {'run': self.run_.record['name']})
+
+class LiveCheckTest(unittest.TestCase):
+    """The release's live check (December 10: a Worker still holding the previous pointer answered 404)."""
+
+    ID = 'd979522-20261210'
+    MANIFEST = b'{"tip": 979522}'
+
+    def check(self, manifest_404s):
+        cfg = {**node.DEFAULTS, 'liveHosts': ['https://a.example', 'https://b.example'], 'liveWaitSeconds': 30}
+        calls = []
+        clock = [0.0]
+
+        def fetch(url, timeout=60):
+            if url.endswith('/dataset/index.json'):
+                return json.dumps({'current': {'id': self.ID}}).encode()
+            calls.append(url)
+            if len(calls) <= manifest_404s:
+                raise urllib.error.HTTPError(url, 404, 'Not Found', None, None)
+            return self.MANIFEST
+
+        def sleep(seconds):
+            clock[0] += seconds
+
+        with mock.patch.object(node, 'fetch', fetch), mock.patch.object(node.time, 'sleep', sleep), \
+                mock.patch.object(node.time, 'monotonic', lambda: clock[0]):
+            node.live_check(cfg, self.ID, self.MANIFEST)
+        return calls
+
+    def test_a_404_is_retried(self):
+        self.assertEqual(len(self.check(manifest_404s=3)), 4)
+
+    def test_a_manifest_that_never_loads_stops_at_the_live_gate(self):
+        with self.assertRaises(node.Gate) as e:
+            self.check(manifest_404s=10 ** 6)
+        self.assertEqual(e.exception.gate, 'live')
+        self.assertIn('404', e.exception.detail)
 
 
 if __name__ == '__main__':

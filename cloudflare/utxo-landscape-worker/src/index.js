@@ -452,7 +452,10 @@ export async function handle(request, env, ctx) {
   if (path === '/dataset/index.json') return json(datasetIndex(await loadData(env)));
   if (path.startsWith('/dataset/')) {
     const m = /^\/dataset\/([^/]+)\/(.+)$/.exec(path);
-    if (!m || !DATASET_ID.test(m[1]) || !DATASET_FILE.test(m[2]) || !datasetIds(await loadData(env)).includes(m[1])) return notFound();
+    if (!m || !DATASET_ID.test(m[1]) || !DATASET_FILE.test(m[2])) return notFound();
+    // Right after a release, another instance may have served the index naming a dataset this one's
+    // cached pointer does not list yet: re-read the pointer before answering 404.
+    if (!datasetIds(await loadData(env)).includes(m[1]) && !datasetIds(await loadData(env, { refresh: true })).includes(m[1])) return notFound();
     const key = await datasetKey(env, m[1], m[2]);
     return key ? serveFile(request, env, ctx, key, m[2]) : notFound();
   }
