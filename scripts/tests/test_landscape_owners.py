@@ -346,28 +346,35 @@ class PreflightTests(unittest.TestCase):
             self.assertEqual((json.loads((work / "scripts.json").read_text()), (work / "txs.jsonl").read_text()), (known, cached))
 
 
-class ExtractTests(unittest.TestCase):
-    def run_extract(self, fake, work, label_path, spec_path):
-        args = SimpleNamespace(spec=spec_path, labels=label_path, fulcrum="fake:1", rest="http://fake",
-                               work=work, concurrency=4, fulcrum_connections=2)
-        with mock.patch.object(owners, "Fulcrum", lambda address: fake), \
-                mock.patch.object(owners, "Rest", lambda base: fake), mock.patch.object(owners, "log"):
-            return owners.extract(args)
+def two_entities(root):
+    """A spec and labels naming A for One and B for Two -> (spec path, labels path)."""
+    spec_path = root / "spec.json"
+    spec_path.write_text(json.dumps(dict(entities=[
+        dict(id="one", name="One", color="#F0B90B", catalogEntity="One", evidenceTypes=["service_disclosure"]),
+        dict(id="two", name="Two", color="#00AAFF", catalogEntity="Two", evidenceTypes=["service_disclosure"])])))
+    write_labels(root / "labels.csv", [(A, "One", "service_disclosure", "2024-01-01"),
+                                       (B, "Two", "service_disclosure", "2024-02-01"),
+                                       (B, "Two", "third_party_exact_tag_via_graphsense", "2021-01-01")])
+    return spec_path, root / "labels.csv"
 
+
+def run_extract(fake, work, label_path, spec_path):
+    args = SimpleNamespace(spec=spec_path, labels=label_path, fulcrum="fake:1", rest="http://fake",
+                           work=work, concurrency=4, fulcrum_connections=2)
+    with mock.patch.object(owners, "Fulcrum", lambda address: fake), \
+            mock.patch.object(owners, "Rest", lambda base: fake), mock.patch.object(owners, "log"):
+        return owners.extract(args)
+
+
+class ExtractTests(unittest.TestCase):
     def test_extract_verifies_resumes_and_fails_on_listunspent_mismatch(self):
         txs, ids = chain()
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            spec_path = root / "spec.json"
-            spec_path.write_text(json.dumps(dict(entities=[
-                dict(id="one", name="One", color="#F0B90B", catalogEntity="One", evidenceTypes=["service_disclosure"]),
-                dict(id="two", name="Two", color="#00AAFF", catalogEntity="Two", evidenceTypes=["service_disclosure"])])))
-            write_labels(root / "labels.csv", [(A, "One", "service_disclosure", "2024-01-01"),
-                                               (B, "Two", "service_disclosure", "2024-02-01"),
-                                               (B, "Two", "third_party_exact_tag_via_graphsense", "2021-01-01")])
+            spec_path, _ = two_entities(root)
             fake = FakeChain(txs, 250)
             work = root / "work"
-            self.assertEqual(self.run_extract(fake, work, root / "labels.csv", spec_path), 0)
+            self.assertEqual(run_extract(fake, work, root / "labels.csv", spec_path), 0)
             with gzip.open(work / "records.csv.gz", "rt", newline="") as stream:
                 rows = list(csv.DictReader(stream))
             self.assertEqual(len(rows), 5)
@@ -383,7 +390,7 @@ class ExtractTests(unittest.TestCase):
 
             fake.extra.append((owners.scripthash(labels.address_script(A)),
                                dict(tx_hash="ee" * 32, tx_pos=0, height=240, value=1)))
-            self.assertEqual(self.run_extract(fake, work, root / "labels.csv", spec_path), 1)
+            self.assertEqual(run_extract(fake, work, root / "labels.csv", spec_path), 1)
             self.assertEqual(fake.rest_calls, fetched)  # the rerun fetched nothing new
             failure = json.loads((work / "verify-failures.json").read_text())
             self.assertEqual(failure["mismatches"][0]["listunspentNotInRecords"], ["ee" * 32 + ":0"])
@@ -391,7 +398,7 @@ class ExtractTests(unittest.TestCase):
             original = fake.request
             fake.request = lambda method, *params: (  # the tip's block was replaced during the run
                 bytes(80).hex() if method == "blockchain.block.header" else original(method, *params))
-            self.assertEqual(self.run_extract(fake, work, root / "labels.csv", spec_path), 1)
+            self.assertEqual(run_extract(fake, work, root / "labels.csv", spec_path), 1)
             fake.request = original
 
             out = root / "datasets"
@@ -439,6 +446,93 @@ class ExtractTests(unittest.TestCase):
         self.assertEqual(mismatches[0]["amountDiffers"], ["aa" * 32 + ":0"])
         _, mismatches = owners.verify(Client([], later=[spend_id]), Rest(), records, sh, 250)
         self.assertEqual(mismatches[0]["recordsNotInListunspent"], ["aa" * 32 + ":0"])
+
+
+def sha256d(data):
+    return hashlib.sha256(hashlib.sha256(data).digest()).digest()
+
+
+class BlockChain(FakeChain):
+    """FakeChain that also serves blocks 0..last: a coinbase, then the height's transactions in order."""
+
+    def __init__(self, txs, tip, last):
+        super().__init__(txs, tip)
+        self.headers, self.blocks, parent = [], {}, bytes(32)
+        for height in range(last + 1):
+            body = [tx([("00" * 32, 0xFFFFFFFF)], [(50, OTHER)], tag=height)]
+            body += [raw for h, raw in txs.values() if h == height]
+            header = struct.pack("<I", 1) + parent + bytes(32) + struct.pack("<III", height, 0, 0)
+            parent = sha256d(header)
+            self.headers.append(header)
+            self.blocks[parent[::-1].hex()] = header + bytes([len(body)]) + b"".join(body)
+
+    def tip(self):
+        return self.tip_height, sha256d(self.headers[self.tip_height])[::-1].hex()
+
+    def request(self, method, *params):
+        if method == "blockchain.block.header":
+            return self.headers[params[0]].hex()
+        return super().request(method, *params)
+
+    def get(self, path, missing_ok=False):
+        name = path.split("/")[-1].split(".")[0]
+        if path.startswith("/rest/blockhashbyheight/"):
+            return sha256d(self.headers[int(name)])[::-1].hex().encode() + b"\n"
+        if path.startswith("/rest/block/"):
+            return self.blocks[name]
+        return super().get(path, missing_ok)
+
+
+class AdvanceTests(unittest.TestCase):
+    def test_advancing_through_blocks_equals_a_fresh_extraction(self):
+        txs, _ = chain()  # Q is created and spent at 200, S (unspent at 150) is spent at 300
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spec_path, label_path = two_entities(root)
+            fake = BlockChain(txs, 150, 300)
+            self.assertEqual(run_extract(fake, root / "at150", label_path, spec_path), 0)
+            fake.tip_height = 300
+            self.assertEqual(run_extract(fake, root / "at300", label_path, spec_path), 0)
+
+            def main(*argv):
+                with mock.patch.object(owners, "Fulcrum", lambda address: fake), \
+                        mock.patch.object(owners, "Rest", lambda base: fake), mock.patch.object(owners, "log"):
+                    return owners.main(list(argv))
+
+            def advance(work, out, tip):
+                return main("advance", "--work", str(root / work), "--out", str(root / out), "--rest", "http://fake",
+                            "--fulcrum", "fake:1", "--tip", str(tip), "--fulcrum-connections", "2")
+
+            self.assertEqual(advance("at150", "to200", 200), 0)
+            self.assertEqual(advance("to200", "to300", 300), 0)
+            with self.assertRaises(SystemExit):
+                advance("to300", "again", 300)
+
+            def rows(work):
+                with gzip.open(root / work / "records.csv.gz", "rt", newline="") as stream:
+                    return list(csv.reader(stream))
+
+            self.assertEqual(rows("to300"), rows("at300"))
+            fresh, advanced = (json.loads((root / work / "extract.json").read_text()) for work in ("at300", "to300"))
+            self.assertEqual((advanced["tip"], advanced["tipHash"], advanced["fulcrumTip"]), (300, fake.tip()[1], 150))
+            self.assertEqual([(run["fromTip"], run["tip"]) for run in advanced["advances"]], [(150, 200), (200, 300)])
+            self.assertEqual((advanced["totals"], advanced["addresses"]), (fresh["totals"], fresh["addresses"]))
+
+            for work in ("at300", "to300"):
+                self.assertEqual(main("build", "--work", str(root / work), "--tip", "250", "--rest", "http://fake",
+                                      "--out-root", str(root / work / "datasets"), "--id", "o250-20261210"), 0)
+            built = [root / work / "datasets" / "o250-20261210" for work in ("at300", "to300")]
+            self.assertEqual(*(sorted((p.relative_to(d), p.read_bytes()) for p in d.rglob("*.bin")) for d in built))
+
+            # A base block that left the chain stops the run before anything is written.
+            replaced = json.loads((root / "at150" / "extract.json").read_text())
+            replaced["fulcrumTipHash"] = "ab" * 32
+            (root / "stale").mkdir()
+            (root / "stale" / "extract.json").write_text(json.dumps(replaced))
+            (root / "stale" / "records.csv.gz").write_bytes((root / "at150" / "records.csv.gz").read_bytes())
+            with self.assertRaisesRegex(SystemExit, "does not extend"):
+                advance("stale", "from-stale", 300)
+            self.assertFalse((root / "from-stale").exists())
 
 
 class DatasetTests(unittest.TestCase):
