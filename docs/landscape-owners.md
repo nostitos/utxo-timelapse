@@ -163,8 +163,14 @@ supplements=(); for f in "$OWNERS/labels-$DATE"/research/*/*_supplement.json; do
   --labels "$OWNERS/labels-$DATE/labels_extended_resolved.csv" \
   --fulcrum 192.168.8.234:50002 --rest http://127.0.0.1:18352 --work "$OWNERS/extract"
 
-# 4. The owner dataset at the landscape release's tip, then its check against that dataset.
-"$PY" scripts/landscape_owners.py build --work "$OWNERS/extract" --tip <tip> \
+# 3b. Or, with the same addresses, the newest records carried through the blocks after them
+#     (about 18 minutes for 3,027 blocks); --work is the extraction or the last advance folder.
+"$PY" scripts/landscape_owners.py advance --work "$OWNERS/extract" --out "$OWNERS/advance-$DATE" \
+  --rest http://127.0.0.1:18352 --fulcrum 192.168.8.234:50002
+
+# 4. The owner dataset at the landscape release's tip from the newest records (the extraction or the
+#    last advance), then its check against that dataset.
+"$PY" scripts/landscape_owners.py build --work "$OWNERS/advance-$DATE" --tip <tip> \
   --rest http://127.0.0.1:18352 --out-root "$OWNERS"
 node landscape/tools/owners-check.mjs --data "/Volumes/4T Data/buv_render/landscape_<tip>" \
   --owners "$OWNERS/o<tip>-$DATE"
@@ -180,6 +186,25 @@ height, the outputs paying listed scripts (vout, sats, script index) and the inp
 history transaction. It builds one record per output at that tip: txid, vout, address, entity,
 created, spent (empty when unspent) and sats, in `records.csv.gz`. A run over hundreds of thousands
 of addresses outlasts several blocks, so it does not chase the tip; rerun it to move forward.
+
+`advance` moves those records to a later block without asking Fulcrum about every address. It holds
+only the unspent records of `--work` (an extraction or an earlier advance) and reads every block after
+their tip, up to `--tip` (default: the node's tip less 6), whole from `/rest/block/<hash>.bin`. In
+each transaction an input that spends an unspent record closes it at that block, and an output paying
+a listed script becomes a new record, so outputs created and spent inside the range are kept too. It
+then checks every address the blocks touched, and `--sample` others (2,000), against Fulcrum's
+`listunspent` exactly as `extract` does, and writes `records.csv.gz` and `extract.json` into the new
+`--out` folder; `--work` is left as it was. `extract.json` keeps the extraction's `fulcrumTip`, adds
+`tip`, `tipHash` and one `advances` entry per run, and updates each address's history, first use,
+records and unspent outputs. `build` reads that folder as it reads an extraction. Addresses new to the
+catalog still need `preflight` and `extract`, which read their whole history.
+
+On December 10, 2026 `advance` carried the November 18 extraction (710,170 addresses at block
+976,524) through 3,027 blocks to 979,551 in 17.5 minutes, peaking at 5.1 GB: 13.5 minutes reading
+blocks, 3.5 minutes checking 15,072 addresses and writing. The Mac's CPU stays almost idle; the link
+to the node sets the pace, about 4 blocks (8 MB) a second through the tunnel with its `-C`
+compression (3 a second without it), and 8 parallel fetches instead of the default 4 hardly help.
+`build` then took 2 minutes and 7.4 GB, and `owners-check` 78 s.
 
 `build --tip T` keeps records created at or below T with more than 0 sats, drops records spent in
 the block that created them, and counts outputs spent after T as unspent. It reads T's hash from
@@ -204,6 +229,10 @@ current block. For `o974310-20261104` that is an 81 MB file of 11.2 million reco
   and a record missing from `listunspent` must be spent by a transaction in that address's history
   above the tip or in its mempool. Any other difference writes `verify-failures.json` and exits
   with status 1, as does a tip block that was reorganised during the run.
+- `advance` requires each block to extend the one before it, and the first to extend the records'
+  tip; when the chain has replaced that block it stops before writing anything, and the next run
+  starts from an earlier folder. An address no new block touched keeps the unspent set its earlier
+  check confirmed, so it checks the touched addresses and a random sample of the rest the same way.
 - `extract.json` records, per address, its evidence, history size, first use, records, unspent
   outputs and sats, and whether it verified, plus the totals, both tips and the label file's SHA-256.
 - `owners-check.mjs` matches every owner creation and spend against that block's landscape
@@ -213,9 +242,12 @@ Tests: `"$PY" -m unittest scripts/tests/test_landscape_owners.py scripts/tests/t
 
 ## Refreshing the owner data
 
-The owner refresh is not part of a routine site or 3D update. `extract` currently rescans all 687,047
-addresses, which takes about an hour, so ask the founder before running `extract`, `build` or the publish
-steps. A landscape release keeps the published owner data, which can end at an earlier block. When asked:
+The owner refresh is not part of a routine site or 3D update: ask the founder before running `advance`,
+`extract`, `build` or the publish steps. A landscape release keeps the published owner data, which can
+end at an earlier block. To bring the same addresses to a newer block, run `advance` from the newest
+records (the `extract` work folder or the last `advance-<date>` folder), then step 4 below: about
+half an hour in all for a month of blocks. To change the addresses (`extract` rereads every address's
+history: 1 h 48 min for the 710,170 of `labels-20261116` on November 18):
 
 1. Run `fetch-sources` into a new `labels-$DATE/research` with `--reuse` pointing at the previous run's
    research folders (it reads every `*.json` manifest there), so archived files are linked instead of
@@ -261,6 +293,7 @@ Follow "Publish owner data" in [cloudflare/utxo-landscape-worker/README.md](../c
 | `<work>/history/<scripthash>.tsv`, `.json` | Confirmed history (height, txid), and the height it is complete through |
 | `<work>/txs.jsonl` | Transaction cache: `t` txid, `h` height, `g` script count when parsed, `o` listed outputs, `i` history inputs |
 | `<work>/records.csv.gz`, `extract.json` | One row per output, and the extraction summary |
+| `advance-<date>/records.csv.gz`, `extract.json` | The same pair carried to a later block by `advance`; the input of the next `advance` or `build` |
 | `labels-<date>/research/<id>/` | One source's archives, `fetch_state.json`, `<id>_labels.csv`, `<id>_rejected.csv` and `<id>_supplement.json` |
 | `labels-<date>/research/fetch_report.json`, `candidates.json` | Each source's last outcome; the candidate exchanges and their seed lists |
 | `labels-<date>/coverage_report.json`, `.md`, `preflight.json` | Per-entity coverage of the catalog; the node work left for the new addresses |

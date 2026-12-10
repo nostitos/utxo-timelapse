@@ -7,6 +7,8 @@
   preflight        history of addresses new to the extraction, cached, and the work still to do
   extract          every output paying the spec's exact addresses, from Fulcrum history and
                    Bitcoin Core REST transactions, verified against Fulcrum's listunspent
+  advance          an extraction's records carried through the blocks after it, read from Bitcoin
+                   Core REST; the addresses they touch are checked against Fulcrum's listunspent
   build            records cut at a landscape tip -> owner dataset read by the replay worker
 
 No clustering: only the catalog's addresses are followed. Standard library only, apart
@@ -21,9 +23,11 @@ import datetime as dt
 import gzip
 import hashlib
 import http.client
+import itertools
 import json
 import os
 import queue
+import random
 import re
 import shutil
 import socket
@@ -34,7 +38,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
-from collections import defaultdict
+from collections import defaultdict, deque
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -55,6 +59,11 @@ METHOD = ("Exact addresses only: those a list names and the wallets accepted fro
           "counted by its evidence. Nothing is clustered here. Every output paying them is traced from "
           "Fulcrum's address history and Bitcoin Core's transactions, and the unspent set is "
           "checked against Fulcrum's listunspent.")
+ADVANCE_METHOD = ("Exact addresses only: those a list names and the wallets accepted from on-chain inference, each "
+                  "counted by its evidence. Nothing is clustered here. Every output paying them is traced from "
+                  "Fulcrum's address history and Bitcoin Core's transactions up to the extraction, then from "
+                  "every block after it, and the unspent set of each address those blocks touched is checked "
+                  "against Fulcrum's listunspent.")
 
 
 def log(message: str) -> None:
@@ -861,8 +870,9 @@ def read_records(path: Path):
 
 def build(args) -> int:
     extract_info = json.loads((args.work / "extract.json").read_text())
-    if not 0 <= args.tip <= extract_info["fulcrumTip"]:
-        raise SystemExit(f"--tip must be at most the extraction tip {extract_info['fulcrumTip']}; rerun extract")
+    limit = extract_info.get("tip", extract_info["fulcrumTip"])  # an advance moves the records past Fulcrum's tip
+    if not 0 <= args.tip <= limit:
+        raise SystemExit(f"--tip must be at most the records' tip {limit}; run advance or extract")
     ident = args.id or f"o{args.tip}-{dt.date.today():%Y%m%d}"
     if not re.fullmatch(r"o\d{1,7}-\d{8}", ident):  # the form landscape/web/replay/owners.js accepts
         raise SystemExit(f"dataset id {ident!r} must look like o<tip>-<YYYYMMDD>")
@@ -874,6 +884,200 @@ def build(args) -> int:
     manifest = json.loads((out / "owners.json").read_text())
     log(f"wrote {out}: long {manifest['files']['long']['records']} records, "
         f"{len(manifest['files']['short'])} short chunks")
+    return 0
+
+
+# --- advance ---------------------------------------------------------------------------
+
+def outpoint_key(txid: str, vout: int) -> bytes:
+    """An outpoint as a transaction input serializes it: the txid in internal byte order, then vout."""
+    return bytes.fromhex(txid)[::-1] + vout.to_bytes(4, "little")
+
+
+def record_rows(path: Path):
+    """records.csv.gz rows as lists of strings, in RECORD_FIELDS order."""
+    with gzip.open(path, "rt", newline="") as stream:
+        reader = csv.reader(stream)
+        if tuple(next(reader)) != RECORD_FIELDS:
+            raise SystemExit(f"{path} does not start with the record header {','.join(RECORD_FIELDS)}")
+        yield from reader
+
+
+def scan_block(raw: bytes, scripts: dict[bytes, int], unspent: dict):
+    """For each transaction of a serialized block that spends a key of unspent or pays a listed script:
+    (txid in internal byte order, spent keys, paid outputs as (vout, sats, script index)). The caller
+    updates unspent before the next transaction is read, so spends within the block are found."""
+    count, pos = read_varint(raw, 80)
+    for _ in range(count):
+        start = pos
+        segwit = raw[pos + 4] == 0 and raw[pos + 5] != 0
+        inputs, pos = read_varint(raw, pos + (6 if segwit else 4))
+        spends = []
+        for _ in range(inputs):
+            key = raw[pos:pos + 36]
+            if key in unspent:
+                spends.append(key)
+            length, pos = read_varint(raw, pos + 36)
+            pos += length + 4
+        outputs, pos = read_varint(raw, pos)
+        paid = []
+        for vout in range(outputs):
+            length, script = read_varint(raw, pos + 8)
+            index = scripts.get(raw[script:script + length])
+            if index is not None:
+                paid.append((vout, int.from_bytes(raw[pos:pos + 8], "little"), index))
+            pos = script + length
+        body_end = pos
+        if segwit:
+            for _ in range(inputs):
+                items, pos = read_varint(raw, pos)
+                for _ in range(items):
+                    length, pos = read_varint(raw, pos)
+                    pos += length
+        pos += 4
+        if spends or paid:
+            body = raw[start:start + 4] + raw[start + 6:body_end] + raw[pos - 4:pos] if segwit else raw[start:pos]
+            yield hashlib.sha256(hashlib.sha256(body).digest()).digest(), spends, paid
+    if pos != len(raw):
+        raise ValueError("block length does not match its transactions")
+
+
+def read_blocks(rest: Rest, first: int, last: int, parent: str, workers: int):
+    """(height, hash, raw block) for first..last in order, fetched ahead on worker threads. Each block
+    must extend the one before it and the first must extend parent, so a replaced base stops the run."""
+    def fetch(height: int) -> tuple[str, bytes]:
+        block_hash = rest.get(f"/rest/blockhashbyheight/{height}.hex").decode().strip()
+        return block_hash, rest.get(f"/rest/block/{block_hash}.bin")
+
+    heights = iter(range(first, last + 1))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        ahead = deque((height, pool.submit(fetch, height)) for height in itertools.islice(heights, workers * 4))
+        while ahead:
+            height, future = ahead.popleft()
+            ahead.extend((h, pool.submit(fetch, h)) for h in itertools.islice(heights, 1))
+            block_hash, raw = future.result()
+            if raw[4:36][::-1].hex() != parent:
+                raise SystemExit(f"block {height} does not extend {parent}: the chain changed at or below the "
+                                 "records' tip; advance from an earlier extraction")
+            if hashlib.sha256(hashlib.sha256(raw[:80]).digest()).digest()[::-1].hex() != block_hash:
+                raise ValueError(f"block {height}: REST returned a block that does not hash to {block_hash}")
+            parent = block_hash
+            yield height, block_hash, raw
+
+
+def advance(args) -> int:
+    """Carry an extraction's records (or an earlier advance's) through the blocks after its tip."""
+    started = time.monotonic()
+    info = json.loads((args.work / "extract.json").read_text())
+    if info.get("method") not in (None, ADVANCE_METHOD):
+        raise SystemExit(f"{args.work} holds other records (its method is {info['method']!r}); advance follows addresses")
+    base, base_hash = info.get("tip", info["fulcrumTip"]), info.get("tipHash", info["fulcrumTipHash"])
+    rest = Rest(args.rest)
+    tip = args.tip if args.tip is not None else json.loads(rest.get("/rest/chaininfo.json"))["blocks"] - REORG_DEPTH
+    if tip <= base:
+        raise SystemExit(f"the records already reach block {base}; nothing to advance to block {tip}")
+    if args.out.exists() and any(args.out.iterdir()):
+        raise SystemExit(f"{args.out} exists and is not empty")
+    client = Fulcrum(args.fulcrum)
+    fulcrum_tip = client.tip()[0]
+    if fulcrum_tip < tip:
+        raise SystemExit(f"Fulcrum is at block {fulcrum_tip}, below {tip}; its listunspent cannot check the result")
+    addresses = info["addresses"]
+    number = {item["address"]: index for index, item in enumerate(addresses)}
+    scripts = {labels.address_script(item["address"]): index for index, item in enumerate(addresses)}
+    unspent = {}  # outpoint key -> (address number, sats, the new record, or None for an earlier one)
+    for row in record_rows(args.work / "records.csv.gz"):
+        if not row[5]:
+            unspent[outpoint_key(row[0], int(row[1]))] = (number[row[2]], int(row[6]), None)
+    log(f"{len(addresses)} addresses, {len(unspent)} unspent records at block {base}; reading blocks to {tip}")
+
+    added, closed, history, first, transactions = [], {}, defaultdict(int), {}, 0
+    tip_hash = base_hash
+    for height, tip_hash, raw in read_blocks(rest, base + 1, tip, base_hash, args.block_workers):
+        for txid, spends, paid in scan_block(raw, scripts, unspent):
+            touched = set()
+            for key in spends:
+                index, _, record = unspent.pop(key)
+                touched.add(index)
+                if record is None:
+                    closed[key] = height
+                else:
+                    record[5] = height
+            for vout, sats, index in paid:
+                item = addresses[index]
+                record = [txid[::-1].hex(), vout, item["address"], item["entity"], height, None, sats]
+                added.append(record)
+                unspent[txid + vout.to_bytes(4, "little")] = (index, sats, record)
+                touched.add(index)
+            transactions += 1
+            for index in touched:
+                history[index] += 1
+                first.setdefault(index, height)
+        if height % 500 == 0 or height == tip:
+            log(f"block {height}: {len(added)} new records, {len(closed)} earlier ones spent, {len(history)} addresses touched")
+
+    # Every touched address and a sample of the others against listunspent: an untouched address keeps
+    # the unspent set its earlier check confirmed, unless the scan missed a transaction.
+    untouched = [index for index in range(len(addresses)) if index not in history]
+    check = set(history) | set(random.Random(tip).sample(untouched, min(args.sample, len(untouched))))
+    rows = [(key[:32][::-1].hex(), int.from_bytes(key[32:], "little"), addresses[index]["address"], None, None, None, sats)
+            for key, (index, sats, _) in unspent.items() if index in check]
+    sh = {addresses[index]["address"]: addresses[index]["scripthash"] for index in check}
+    results, mismatches = verify(client, rest, rows, sh, tip, lambda: Fulcrum(args.fulcrum), args.fulcrum_connections)
+    args.out.mkdir(parents=True, exist_ok=True)
+    if mismatches:
+        write_json(args.out / "verify-failures.json", dict(tip=tip, mismatches=mismatches))
+        log(f"listunspent disagrees for {len(mismatches)} of {len(check)} addresses; see verify-failures.json")
+        return 1
+    if rest.get(f"/rest/blockhashbyheight/{tip}.hex").decode().strip() != tip_hash:
+        log(f"block {tip} was reorganised during the run; run advance again")
+        return 1
+
+    added.sort(key=lambda record: (record[4], record[0], record[1]))
+    temporary, written, replaced = args.out / "records.csv.gz.tmp", 0, 0
+    with gzip.open(temporary, "wt", newline="", compresslevel=6) as stream:
+        writer = csv.writer(stream)
+        writer.writerow(RECORD_FIELDS)
+        for row in record_rows(args.work / "records.csv.gz"):
+            if not row[5] and (spent := closed.get(outpoint_key(row[0], int(row[1])))) is not None:
+                row[5], replaced = spent, replaced + 1
+            writer.writerow(row)
+            written += 1
+        writer.writerows((*record[:5], "" if record[5] is None else record[5], record[6]) for record in added)
+        written += len(added)
+    if replaced != len(closed) or written != info["totals"]["records"] + len(added):
+        raise RuntimeError(f"{args.work / 'records.csv.gz'} changed during the run")
+    os.replace(temporary, args.out / "records.csv.gz")
+
+    unspent_of, records_of = defaultdict(lambda: [0, 0]), defaultdict(int)
+    for index, sats, _ in unspent.values():
+        unspent_of[index][0] += 1
+        unspent_of[index][1] += sats
+    for record in added:
+        records_of[number[record[2]]] += 1
+    for index, item in enumerate(addresses):
+        item["history"] += history.get(index, 0)
+        if item["firstUse"] is None and index in first:
+            item["firstUse"] = first[index]
+        item["records"] += records_of.get(index, 0)
+        item["unspent"], item["unspentSats"] = unspent_of.get(index, (0, 0))
+        item.update(results.get(item["address"], {}))
+    totals = dict(info["totals"], historyItems=sum(item["history"] for item in addresses),
+                  transactions=info["totals"]["transactions"] + transactions, records=written,
+                  unspent=len(unspent), unspentSats=sum(sats for _, sats, _ in unspent.values()),
+                  verified=all(item["verified"] for item in addresses))
+    run = dict(fromTip=base, fromHash=base_hash, tip=tip, tipHash=tip_hash, blocks=tip - base,
+               transactions=transactions, newRecords=len(added),
+               spentRecords=len(closed) + sum(record[5] is not None for record in added),
+               touchedAddresses=len(history), checkedAddresses=len(check), seconds=round(time.monotonic() - started))
+    out = dict(format=info["format"], createdUtc=dt.datetime.now(dt.timezone.utc).isoformat(),
+               startTip=info["startTip"], fulcrumTip=info["fulcrumTip"], fulcrumTipHash=info["fulcrumTipHash"],
+               tip=tip, tipHash=tip_hash, labels=info["labels"], method=ADVANCE_METHOD,
+               advances=[*info.get("advances", []), run])
+    out.update({key: value for key, value in info.items() if key not in out}, totals=totals)
+    write_json(args.out / "extract.json", out)
+    log(f"block {tip}: {written} records, {len(unspent)} unspent; {len(added)} new and {run['spentRecords']} spent "
+        f"in {run['blocks']} blocks; listunspent matches all {len(check)} checked addresses; {run['seconds']} s")
     return 0
 
 
@@ -909,6 +1113,16 @@ def main(argv=None) -> int:
     ext.add_argument("--rest", required=True, help="Bitcoin Core REST base URL")
     # The node is disk-bound: more parallel reads only queue in bitcoind's work queue.
     ext.add_argument("--concurrency", type=int, default=12, help="parallel REST requests (default 12)")
+    adv = commands.add_parser("advance", help="carry the records through the blocks after their tip")
+    adv.add_argument("--work", type=Path, required=True, help="folder with extract.json and records.csv.gz")
+    adv.add_argument("--out", type=Path, required=True, help="new folder for the advanced pair")
+    adv.add_argument("--rest", required=True, help="Bitcoin Core REST base URL")
+    adv.add_argument("--fulcrum", required=True, help="host:port of a plaintext Fulcrum server")
+    adv.add_argument("--tip", type=int, help=f"last block to read (default: the node's tip less {REORG_DEPTH})")
+    adv.add_argument("--sample", type=int, default=2000,
+                     help="untouched addresses also checked against listunspent (default 2000)")
+    adv.add_argument("--fulcrum-connections", type=int, default=8)
+    adv.add_argument("--block-workers", type=int, default=4, help="blocks fetched ahead in parallel (default 4)")
     bld = commands.add_parser("build", help="cut the records at a landscape tip into an owner dataset")
     bld.add_argument("--work", type=Path, required=True)
     bld.add_argument("--tip", type=int, required=True)
@@ -924,7 +1138,7 @@ def main(argv=None) -> int:
     if args.command == "coverage-report":
         print(json.dumps(sources.coverage_report(args.labels, args.registry, args.research, args.out), indent=2))
         return 0
-    return dict(preflight=preflight, extract=extract, build=build)[args.command](args)
+    return dict(preflight=preflight, extract=extract, advance=advance, build=build)[args.command](args)
 
 
 if __name__ == "__main__":
